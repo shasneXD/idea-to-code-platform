@@ -31,7 +31,7 @@ def test_run_clarification_approval_and_checkpoint_resume() -> None:
     draft = clarified.json()
     assert draft["pending_action"]["kind"] == "requirements_approval"
     assert draft["requirements"]["users"] == ["Local customers in Noida"]
-    assert "no online payments" in draft["requirements"]["functional_requirements"][0]
+    assert any("Online payments are not included" in item for item in draft["requirements"]["functional_requirements"])
     assert draft["status"] == "waiting_for_user"
 
     approved = client.post(
@@ -39,12 +39,23 @@ def test_run_clarification_approval_and_checkpoint_resume() -> None:
         json={"decision": "approved"},
     )
     assert approved.status_code == 200
-    assert approved.json()["status"] == "completed"
+    assert approved.json()["status"] == "waiting_for_user"
     assert approved.json()["requirements_approved"] is True
+    assert approved.json()["pending_action"]["kind"] == "design_approval"
+    assert approved.json()["design_spec"]["pages"]
+
+    design_approved = client.post(
+        f"/api/runs/{run['run_id']}/design/approval",
+        json={"decision": "approved"},
+    )
+    assert design_approved.status_code == 200
+    assert design_approved.json()["status"] == "completed"
+    assert design_approved.json()["design_approved"] is True
 
     fetched = client.get(f"/api/runs/{run['run_id']}")
     assert fetched.status_code == 200
     assert fetched.json()["requirements_approved"] is True
+    assert fetched.json()["design_approved"] is True
 
 
 def test_clarification_rejects_missing_answers_and_wrong_stage() -> None:
