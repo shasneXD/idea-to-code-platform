@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from time import perf_counter
 from typing import Protocol
 
@@ -99,32 +100,79 @@ class LocalRequirementsGenerator:
         assumptions: list[str] = []
 
         audience = answers.get("audience_and_area", "").strip()
+        audience_is_a_sentence = any(
+            phrase in audience.casefold()
+            for phrase in ("will be used", "it should", "they should", "to buy", "to order", "explore ")
+        )
         if audience and not _is_undecided(audience):
-            users.append(audience)
+            if audience_is_a_sentence:
+                role = re.search(r"\b(customer|shopper|visitor|member|student|employee|admin|owner)s?\b", audience, re.IGNORECASE)
+                if role:
+                    users.append(f"{role.group(1).capitalize()}s")
+                else:
+                    users.append("Users described in the clarification answer")
+            else:
+                users.append(audience)
         else:
             missing.append("Primary audience and service area")
 
         purchase = answers.get("purchase_flow", "").strip()
-        if purchase and not _is_undecided(purchase):
+        extra_details = answers.get("fulfillment_and_brand", "").strip()
+        confirmed_scope = f"{audience} {purchase} {extra_details}".casefold()
+        extracted_features: list[str] = []
+        feature_rules = [
+            (r"\b(browse|explore|catalog|shop products)\b", "Customers can browse the product catalog."),
+            (r"\b(wishlist|wish list)\b", "Customers can save products to a wishlist."),
+            (r"\b(login|log in|sign.?up|account)\b", "Customers can create an account and sign in."),
+            (r"\b(buy|purchase|order|checkout|transaction)\b", "Customers can submit an order for selected products."),
+            (r"\b(order id|confirmation|confirm.*email|email.*order)\b", "Customers receive an order confirmation by email with an order reference."),
+            (r"\b(seller|shop owner)\b.*\b(email|notify|notification)\b|\b(email|notify|notification)\b.*\b(seller|shop owner)\b", "The seller receives an order notification email using a configured environment variable for the recipient address."),
+        ]
+        for pattern, requirement in feature_rules:
+            if re.search(pattern, confirmed_scope, re.IGNORECASE) and requirement not in extracted_features:
+                extracted_features.append(requirement)
+        if re.search(r"\b(no|without|exclude)\b.{0,24}\b(online )?payments?\b", confirmed_scope, re.IGNORECASE):
+            extracted_features.append("Online payments are not included in the MVP.")
+
+        if extracted_features:
+            functional.extend(extracted_features)
+            pages.extend(extracted_features)
+            criteria.extend(
+                f"The application must meet this requirement: {requirement}"
+                for requirement in extracted_features
+            )
+        elif purchase and not _is_undecided(purchase):
             functional.append(purchase)
             pages.append(f"Customer journey: {purchase}")
             criteria.append(f"The delivered product supports the agreed customer journey: {purchase}")
-        else:
+        elif not purchase or _is_undecided(purchase):
             missing.append("Required customer journey and online payment scope")
 
-        extra_details = answers.get("fulfillment_and_brand", "").strip()
         if extra_details and not _is_undecided(extra_details):
-            if _questions_for(idea) is QUESTION_SET:
-                functional.append(extra_details)
-                pages.append(f"Fulfillment and brand content: {extra_details}")
-            else:
-                constraints.append(extra_details)
+            if not re.search(r"\b(no constraints|none|no preferences)\b", extra_details, re.IGNORECASE):
+                if re.search(r"\bseller\b.*\b(email|notify|notification)\b|\b(email|notify|notification)\b.*\bseller\b", extra_details, re.IGNORECASE):
+                    if "The seller receives an order notification email using a configured environment variable for the recipient address." not in functional:
+                        functional.append("The seller receives an order notification email using a configured environment variable for the recipient address.")
+                elif _questions_for(idea) is QUESTION_SET:
+                    functional.append(extra_details)
+                    pages.append(f"Fulfillment and brand content: {extra_details}")
+                else:
+                    constraints.append(extra_details)
         else:
             missing.append(
                 "Fulfillment and brand details"
                 if _questions_for(idea) is QUESTION_SET
                 else "Additional constraints and preferences"
             )
+
+        if re.search(r"\b(buy|purchase|order|checkout|transaction)\b", confirmed_scope, re.IGNORECASE) and not re.search(
+            r"\b(stripe|paypal|payment provider|payment gateway|cash on delivery|pay on delivery)\b",
+            confirmed_scope,
+            re.IGNORECASE,
+        ):
+            missing.append("Payment method/provider, if customers are expected to pay online")
+        if re.search(r"\bseller\b.*\b(email|notify|notification)\b|\b(email|notify|notification)\b.*\bseller\b", confirmed_scope, re.IGNORECASE):
+            missing.append("Seller notification email address and email service configuration (store credentials outside source control)")
 
         if feedback.strip():
             assumptions.append(f"Human reviewer requested changes: {feedback.strip()}")
