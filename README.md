@@ -1,10 +1,10 @@
 # Idea-to-Code
 
-A stateful software-engineering workflow that takes an idea through requirements, design, Jira planning, repository-aware implementation, verification, and deployment. The first two milestones establish the architecture and a resumable, human-reviewed requirements workflow.
+A stateful software-engineering workflow that takes an idea through requirements, design, Jira planning, repository-aware implementation, verification, and deployment. The first three milestones establish a resumable requirements and design workflow with separate human approval gates.
 
 ## Current milestone
 
-**Milestone 2: Idea → requirements.** The React UI collects an idea, asks targeted follow-up questions, renders a structured requirements draft, and gates completion on human approval. LangGraph checkpoints and resumes clarification and approval interrupts. With `OPENAI_API_KEY` configured, a focused Requirements node uses OpenAI Structured Outputs with Pydantic validation. Without a key, a no-secret fallback asks clarification questions and records only user-provided details; it does not invent business requirements. Jira/design/coding/deployment remain later milestones.
+**Milestone 3: Requirements → design.** After requirements approval, a focused Design node produces an implementation-ready specification for navigation, pages/sections/components, user flows, responsive behavior, design tokens, accessibility, UI states, assumptions, and open decisions. The UI renders page previews and a design-system proposal. A separate LangGraph interrupt records design approval, rejection, or bounded revision feedback before Jira planning. With `OPENAI_API_KEY`, requirements and design use OpenAI Structured Outputs validated by Pydantic; without it, deterministic fallbacks create a clearly labeled proposal and preserve open decisions.
 
 ## Architecture and data flow
 
@@ -24,7 +24,7 @@ flowchart TD
   B --> O[Application URL]
 ```
 
-The API creates a run and exposes clarification, approval, and state retrieval. LangGraph owns typed run state, conditional routing, bounded retries/revisions, checkpointing, and human interrupts. The Requirements node uses OpenAI Structured Outputs when configured, then validates the response with Pydantic before storing it. The API and fallback path are deterministic; neither fabricates unanswered product details. Local development uses an in-memory checkpointer; production wiring will use PostgreSQL for durable resume. Jira/GitHub/deployment nodes are later milestones.
+The API creates a run and exposes clarification, requirements approval, design approval, and state retrieval. LangGraph owns typed run state, conditional routing, bounded retries/revisions, checkpointing, and separate human interrupts. Requirements and design nodes use OpenAI Structured Outputs when configured, then validate responses with Pydantic. Local development uses an in-memory checkpointer; production wiring will use PostgreSQL for durable resume. Jira/GitHub/deployment nodes are later milestones.
 
 See [docs/architecture.md](docs/architecture.md) for the complete system design, state schema, node map, security boundaries, and integration plan.
 
@@ -50,7 +50,7 @@ The backend dependency set is in `backend/pyproject.toml`; the browser app depen
 
 ## Run locally
 
-Copy `.env.example` to `.env`. Add an OpenAI API key to `OPENAI_API_KEY` to enable model-generated requirements. A ChatGPT subscription or login password is not an API key. Never commit `.env`.
+Copy `.env.example` to `.env`. Add an OpenAI API key to `OPENAI_API_KEY` to enable model-generated requirements and designs. A ChatGPT subscription or login password is not an API key. Never commit `.env`.
 
 ```bash
 docker compose up --build
@@ -69,6 +69,6 @@ cd backend && python -m pytest
 cd frontend && npm run build
 ```
 
-The requirements API is configured through `OPENAI_API_KEY`; Jira, GitHub, execution, and deployment APIs are staged for later milestones. Human approval is required before the workflow advances past requirements.
+Requirements and design generation use `OPENAI_API_KEY` when configured. Jira, GitHub, execution, and deployment APIs are staged for later milestones. Human approval is required before the workflow advances from requirements to design and from design to Jira planning.
 
 Jira and GitHub will be configured once for the platform and reused by all generated projects. The connected GitHub owner is `shasneXD`; each project receives its own repository under that owner. Each project also receives its own Jira epic/story/task set in the single configured Jira project. No per-project credential entry is planned.
