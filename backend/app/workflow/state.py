@@ -65,6 +65,9 @@ class WorkflowState(TypedDict, total=False):
     approval_decision: Literal["approved", "changes_requested", "rejected"]
     design_spec: dict[str, Any]
     design_approved: bool
+    design_feedback: str
+    design_revision_count: int
+    design_approval_decision: Literal["approved", "changes_requested", "rejected"]
     architecture: dict[str, Any]
     architecture_approved: bool
     jira_project_key: str
