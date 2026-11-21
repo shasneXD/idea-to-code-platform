@@ -16,8 +16,21 @@ type RequirementDraft = {
   assumptions: string[]
   missing_information: string[]
 }
+type DesignPage = { id: string; title: string; purpose: string; sections: { name: string; purpose: string; components: string[] }[] }
+type DesignSpec = {
+  summary: string
+  navigation: string[]
+  pages: DesignPage[]
+  shared_components: string[]
+  user_flows: { name: string; steps: string[]; completion: string }[]
+  responsive_behavior: { mobile: string; tablet: string; desktop: string }
+  design_system: { brand_direction: string; colors: Record<string, string>; typography: Record<string, string>; spacing_and_shape: string; accessibility: string[] }
+  states_and_errors: { area: string; state: string; user_feedback: string }[]
+  assumptions: string[]
+  open_questions: string[]
+}
 type PendingAction = {
-  kind: 'clarification' | 'requirements_approval'
+  kind: 'clarification' | 'requirements_approval' | 'design_approval'
   questions?: Clarification[]
 }
 type Run = {
@@ -26,6 +39,8 @@ type Run = {
   current_stage: string
   idea: string
   requirements?: RequirementDraft
+  design_spec?: DesignSpec
+  design_approved?: boolean
   clarification_questions: Clarification[]
   pending_action: PendingAction | null
   errors?: { code: string; message: string }[]
@@ -108,8 +123,28 @@ export default function App() {
     }
   }
 
+  async function decideDesign(decision: 'approved' | 'changes_requested' | 'rejected') {
+    if (!run) return
+    setBusy(true)
+    setError('')
+    try {
+      const updated = await request<Run>(`/api/runs/${run.run_id}/design/approval`, {
+        method: 'POST',
+        body: JSON.stringify({ decision, feedback }),
+      })
+      setRun(updated)
+      setFeedback('')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not update the design')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const needsClarification = run?.pending_action?.kind === 'clarification'
   const needsApproval = run?.pending_action?.kind === 'requirements_approval'
+  const needsDesignApproval = run?.pending_action?.kind === 'design_approval'
+  const activeStage = run?.current_stage === 'design' ? 1 : 0
 
   return <main className="shell">
     <header className="topbar"><a className="brand" href="/" aria-label="Idea to Code home"><span className="brand-icon">✳</span> idea<span>to</span>code</a><span className="status-pill"><i /> WORKSPACE READY</span></header>
@@ -117,7 +152,7 @@ export default function App() {
       <div className="eyebrow"><span /> YOUR IDEA, ENGINEERED</div>
       <h1>From a spark to<br /><em>something real.</em></h1>
       <p className="intro">Describe what you want to build. Follow every decision from product requirements to a tested, deployed application.</p>
-      <div className="journey" aria-label="Build workflow">{stages.map((stage, index) => <div className="journey-step" key={stage}><span className={index === 0 ? 'step-number active' : 'step-number'}>{String(index + 1).padStart(2, '0')}</span><span>{stage}</span>{index < stages.length - 1 && <b>—</b>}</div>)}</div>
+      <div className="journey" aria-label="Build workflow">{stages.map((stage, index) => <div className="journey-step" key={stage}><span className={index === activeStage ? 'step-number active' : 'step-number'}>{String(index + 1).padStart(2, '0')}</span><span>{stage}</span>{index < stages.length - 1 && <b>—</b>}</div>)}</div>
       <form className="idea-card" onSubmit={startRun}>
         <label htmlFor="idea">WHAT WOULD YOU LIKE TO CREATE?</label>
         <textarea id="idea" value={idea} onChange={event => setIdea(event.target.value)} minLength={8} maxLength={4000} placeholder="For example: Create a website for my flower shop, where customers can browse seasonal bouquets and place an order…" required />
@@ -158,7 +193,31 @@ export default function App() {
           <div className="approval-actions"><button className="action-button" disabled={busy} onClick={() => decideRequirements('approved')}>Approve requirements</button><button className="secondary-button" disabled={busy || !feedback.trim()} onClick={() => decideRequirements('changes_requested')}>Request changes</button><button className="text-button" disabled={busy} onClick={() => decideRequirements('rejected')}>Reject draft</button></div>
         </section>}
 
-        {run.status === 'completed' && <p className="completion-note">Requirements approved. This run is ready for the design milestone.</p>}
+        {run.design_spec && <section className="design-panel">
+          <div className="eyebrow">DESIGN SPECIFICATION</div>
+          <h3>{run.design_spec.summary}</h3>
+          <div className="design-navigation"><strong>Navigation</strong><div>{run.design_spec.navigation.map(item => <span key={item}>{item}</span>)}</div></div>
+          <div className="design-pages"><strong>Page previews</strong>{run.design_spec.pages.map(page => <article className="design-page" key={page.id}>
+            <div className="design-page-title"><h4>{page.title}</h4><small>{page.purpose}</small></div>
+            {page.sections.map(section => <div className="design-section" key={section.name}><strong>{section.name}</strong><small>{section.purpose}</small><div>{section.components.map(component => <span key={component}>{component}</span>)}</div></div>)}
+          </article>)}</div>
+          <DesignList title="Shared components" values={run.design_spec.shared_components} />
+          <div className="design-system"><strong>Design system proposal</strong><p>{run.design_spec.design_system.brand_direction}</p><div className="color-swatches">{Object.entries(run.design_spec.design_system.colors).map(([name, color]) => <span key={name}><i style={{ backgroundColor: color }} />{name}<small>{color}</small></span>)}</div><p>{Object.entries(run.design_spec.design_system.typography).map(([key, value]) => `${key}: ${value}`).join(' · ')}</p><p>{run.design_spec.design_system.spacing_and_shape}</p></div>
+          <div className="responsive-grid"><div><strong>Mobile</strong><p>{run.design_spec.responsive_behavior.mobile}</p></div><div><strong>Tablet</strong><p>{run.design_spec.responsive_behavior.tablet}</p></div><div><strong>Desktop</strong><p>{run.design_spec.responsive_behavior.desktop}</p></div></div>
+          {run.design_spec.user_flows.map(flow => <div className="flow-card" key={flow.name}><strong>{flow.name}</strong><ol>{flow.steps.map((step, index) => <li key={`${flow.name}-${index}`}>{step}</li>)}</ol><small>{flow.completion}</small></div>)}
+          <DesignList title="States and errors" values={run.design_spec.states_and_errors.map(item => `${item.area} · ${item.state}: ${item.user_feedback}`)} />
+          <DesignList title="Assumptions" values={run.design_spec.assumptions} />
+          <DesignList title="Open design decisions" values={run.design_spec.open_questions} />
+        </section>}
+
+        {needsDesignApproval && <section className="review-panel">
+          <h3>Review the design specification</h3>
+          <p>Approve it to make this design the input for the Jira planning milestone. Suggested styles and unresolved questions are labeled above.</p>
+          <label className="question"><strong>Request design changes</strong><small>Describe edits; the workflow allows at most two automated revision passes.</small><textarea value={feedback} onChange={event => setFeedback(event.target.value)} placeholder="Optional unless requesting changes" /></label>
+          <div className="approval-actions"><button className="action-button" disabled={busy} onClick={() => decideDesign('approved')}>Approve design</button><button className="secondary-button" disabled={busy || !feedback.trim()} onClick={() => decideDesign('changes_requested')}>Request changes</button><button className="text-button" disabled={busy} onClick={() => decideDesign('rejected')}>Reject design</button></div>
+        </section>}
+
+        {run.status === 'completed' && <p className="completion-note">Design approved. This run is ready for Jira planning.</p>}
         {run.status === 'failed' && <p className="error" role="alert">{run.errors?.[run.errors.length - 1]?.message ?? 'The workflow failed. Review its error details before continuing.'}</p>}
       </section>}
     </section>
@@ -167,6 +226,11 @@ export default function App() {
 }
 
 function RequirementList({ title, values }: { title: string; values: string[] }) {
+  if (!values.length) return null
+  return <div className="requirement-list"><strong>{title}</strong><ul>{values.map((value, index) => <li key={`${title}-${index}`}>{value}</li>)}</ul></div>
+}
+
+function DesignList({ title, values }: { title: string; values: string[] }) {
   if (!values.length) return null
   return <div className="requirement-list"><strong>{title}</strong><ul>{values.map((value, index) => <li key={`${title}-${index}`}>{value}</li>)}</ul></div>
 }
