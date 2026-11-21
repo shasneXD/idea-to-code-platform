@@ -251,7 +251,7 @@ def import_approved_run(request: ImportRunRequest) -> dict:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     graph.update_state(config, imported, as_node="approve_design")
     try:
-        graph.invoke(Command(goto="draft_jira_plan"), config=config)
+        graph.invoke(None, config=config)
     except Exception:  # noqa: BLE001 - the checkpoint remains available for a safe retry
         logger.exception("jira_plan_generation_failed", extra={"run_id": request.run_id})
         _record_workflow_failure(
@@ -270,17 +270,29 @@ def retry_jira_plan_generation(run_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Run not found")
     if not any(error.get("code") == "JIRA_PLAN_GENERATION_FAILED" for error in snapshot.values.get("errors", [])):
         raise HTTPException(status_code=409, detail="This run has no failed Jira planning step to retry")
+    if not snapshot.values.get("requirements_approved") or not snapshot.values.get("design_approved"):
+        raise HTTPException(status_code=409, detail="The requirements and design must both be approved before Jira planning")
     retries = snapshot.values.get("retry_counts", {}).get("jira_plan_generation", 0)
-    if retries >= 2:
-        raise HTTPException(status_code=409, detail="Jira planning retry limit reached; human investigation is required")
-    retry_counts = {**snapshot.values.get("retry_counts", {}), "jira_plan_generation": retries + 1}
+    if settings.openai_api_key:
+        if retries >= 2:
+            raise HTTPException(status_code=409, detail="Jira planning retry limit reached; human investigation is required")
+        retry_counts = {**snapshot.values.get("retry_counts", {}), "jira_plan_generation": retries + 1}
+    else:
+        local_recoveries = snapshot.values.get("retry_counts", {}).get("jira_plan_local_recovery", 0)
+        if local_recoveries >= 1:
+            raise HTTPException(status_code=409, detail="The one local Jira planning recovery was already used")
+        retry_counts = {**snapshot.values.get("retry_counts", {}), "jira_plan_local_recovery": local_recoveries + 1}
     remaining_errors = [
         error for error in snapshot.values.get("errors", [])
         if error.get("code") != "JIRA_PLAN_GENERATION_FAILED"
     ]
-    graph.update_state(config, {"status": "running", "errors": remaining_errors, "retry_counts": retry_counts})
+    graph.update_state(
+        config,
+        {"status": "running", "errors": remaining_errors, "retry_counts": retry_counts},
+        as_node="approve_design",
+    )
     try:
-        graph.invoke(Command(goto="draft_jira_plan"), config=config)
+        graph.invoke(None, config=config)
     except Exception:  # noqa: BLE001 - preserve checkpoint and avoid exposing provider details
         logger.exception("jira_plan_generation_retry_failed", extra={"run_id": run_id, "attempt": retries + 1})
         _record_workflow_failure(
