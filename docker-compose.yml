@@ -19,6 +19,8 @@ services:
       APP_ENV: development
       WEB_ORIGIN: http://localhost:5173
       DATABASE_URL: postgresql://idea:idea@db:5432/idea_to_code
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}
     ports:
       - "8000:8000"
     depends_on:
