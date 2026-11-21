@@ -4,7 +4,7 @@ A stateful software-engineering workflow that takes an idea through requirements
 
 ## Current milestone
 
-**Milestone 4: Design → Jira.** An approved design and requirements draft produce a Pydantic-validated Jira plan with an epic, user stories, acceptance criteria, and engineering subtasks. The UI lets you review or revise the plan before any Jira write. After approval, the Jira Cloud REST adapter creates and links issues in the shared `SCRUM` project. Deterministic labels allow a resumed/ retried run to reconcile issues and avoid duplicates. With `OPENAI_API_KEY`, planning uses OpenAI Structured Outputs; otherwise, a deterministic planner creates an explicit draft.
+**Milestone 4: Design → Jira + durable run recovery.** An approved design and requirements draft produce a Pydantic-validated Jira plan with an epic, user stories, acceptance criteria, and engineering subtasks. The UI lets you review or revise the plan before any Jira write. After approval, the Jira Cloud REST adapter creates and links issues in the shared `SCRUM` project. Deterministic labels allow a resumed/retried run to reconcile issues and avoid duplicates. Runs persist in local SQLite by default and in PostgreSQL with Docker Compose; the UI restores the last active run after a browser refresh. With `OPENAI_API_KEY`, planning uses OpenAI Structured Outputs; otherwise, a deterministic planner creates an explicit draft.
 
 ## Architecture and data flow
 
@@ -24,7 +24,7 @@ flowchart TD
   B --> O[Application URL]
 ```
 
-The API creates a run and exposes clarification, requirements approval, design approval, Jira-plan approval, Jira creation, and state retrieval. LangGraph owns typed run state, conditional routing, bounded retries/revisions, checkpointing, and separate human interrupts. Requirements, design, and planning nodes use OpenAI Structured Outputs when configured, then validate responses with Pydantic. Local development uses an in-memory checkpointer; Docker includes PostgreSQL for the upcoming durable-checkpointer wiring. Jira writes use the configured Jira Cloud account credentials and are held behind the plan approval interrupt.
+The API creates a run and exposes clarification, requirements approval, design approval, Jira-plan approval, Jira creation, state retrieval, and a validated legacy-run import. LangGraph owns typed run state, conditional routing, bounded retries/revisions, checkpointing, and separate human interrupts. Requirements, design, and planning nodes use OpenAI Structured Outputs when configured, then validate responses with Pydantic. Local development uses a permission-restricted SQLite checkpoint file; Docker Compose uses the PostgreSQL checkpointer. Jira writes use the configured Jira Cloud account credentials and are held behind the plan approval interrupt.
 
 See [docs/architecture.md](docs/architecture.md) for the complete system design, state schema, node map, security boundaries, and integration plan.
 
@@ -69,6 +69,18 @@ cd backend && python -m pytest
 cd frontend && npm run build
 ```
 
-Requirements, design, and Jira plan generation use `OPENAI_API_KEY` when configured. Configure `JIRA_EMAIL` and `JIRA_API_TOKEN` in the local `.env`; the current connected Jira site and shared sample project (`SCRUM`, “My Software Team”) are prefilled in `.env.example`. Check the issue type names if you change projects. The plan is shown for approval before Jira writes. Jira API tokens are managed from Atlassian account security settings; use a dedicated token with only the permissions required to browse/create issues in this project. Do not share the token in chat or commit `.env`.
+Requirements, design, and Jira plan generation use `OPENAI_API_KEY` when configured. Configure `JIRA_EMAIL` and `JIRA_API_TOKEN` in the local `.env`; the connected Jira site and shared sample project (`SCRUM`, “My Software Team”) are prefilled in `.env.example`. Check the issue type names if you change projects. The plan is shown for approval before Jira writes. Jira API tokens are managed from [Atlassian account security](https://id.atlassian.com/manage-profile/security/api-tokens); create a dedicated token with only the access required for this project. Do not share the token in chat or commit `.env`.
 
 Jira and GitHub are configured once for the platform and reused by all generated projects. The connected Jira sample project is `SCRUM`; each run gets a separate epic, stories, and linked subtasks in that shared project. The connected GitHub owner is `shasneXD`; each generated project receives its own repository under that owner. No per-project credential entry is planned.
+
+## Keep runs across refreshes and upgrades
+
+The browser remembers the latest run ID and restores its state on refresh. Local development persists LangGraph checkpoints in `.idea-to-code/checkpoints.sqlite`; Docker Compose stores them in PostgreSQL. Both survive API restarts. Do not remove the `.idea-to-code` folder or the `postgres_data` Docker volume if you want to keep run history.
+
+One-time migration from the earlier Milestone 3 build (which used in-memory checkpoints): while that old backend is still running, save the approved run response before stopping it:
+
+```bash
+curl -fsS http://localhost:8000/api/runs/YOUR_RUN_ID -o ~/Desktop/idea-to-code-run-backup.json
+```
+
+After pulling this milestone and restarting the app, select **Restore it here** under the idea form and choose that JSON file. The import preserves the approved requirements and design and resumes at Jira plan review, so you do not need to re-enter or re-approve them. New runs need no export/import step.
