@@ -66,10 +66,17 @@ def _run_response(run_id: str) -> dict:
             "design_spec": snapshot.values.get("design_spec", {}),
             "choices": ["approved", "changes_requested", "rejected"],
         }
+    elif "approve_jira_plan" in snapshot.next:
+        pending_action = {
+            "kind": "jira_plan_approval",
+            "jira_plan": snapshot.values.get("jira_plan", {}),
+            "choices": ["approved", "changes_requested", "rejected"],
+        }
     return {
         **snapshot.values,
         "next_nodes": list(snapshot.next),
         "pending_action": pending_action,
+        "integrations": {"jira_configured": settings.jira_configured, "jira_project_key": settings.jira_project_key},
     }
 
 
@@ -238,6 +245,72 @@ def approve_design(run_id: str, request: RequirementsApprovalRequest) -> dict:
             run_id,
             "DESIGN_APPROVAL_FAILED",
             "The design decision could not be saved. Review the server logs and retry.",
+        )
+        return _run_response(run_id)
+    return _run_response(run_id)
+
+
+@app.post("/api/runs/{run_id}/jira/approval")
+def approve_jira_plan(run_id: str, request: RequirementsApprovalRequest) -> dict:
+    config = _thread_config(run_id)
+    snapshot = graph.get_state(config)
+    if not snapshot.values:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if "approve_jira_plan" not in snapshot.next:
+        raise HTTPException(status_code=409, detail="This run is not waiting for Jira plan approval")
+    if request.decision == "changes_requested" and not request.feedback.strip():
+        raise HTTPException(status_code=422, detail="Explain the requested Jira plan changes")
+    if request.decision == "approved" and not settings.jira_configured:
+        raise HTTPException(
+            status_code=503,
+            detail="Jira is not configured. Set JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN, and JIRA_PROJECT_KEY, then retry.",
+        )
+
+    try:
+        graph.invoke(
+            Command(
+                resume={
+                    "decision": request.decision,
+                    "feedback": request.feedback.strip(),
+                    "actor": "user",
+                }
+            ),
+            config=config,
+        )
+    except Exception:  # noqa: BLE001 - don't expose credentials or raw Jira responses to API clients
+        _record_workflow_failure(
+            run_id,
+            "JIRA_ISSUE_CREATION_FAILED",
+            "Jira issue creation failed. Check project permissions and issue type settings, then retry.",
+        )
+        return _run_response(run_id)
+    return _run_response(run_id)
+
+
+@app.post("/api/runs/{run_id}/jira/retry")
+def retry_jira_creation(run_id: str) -> dict:
+    config = _thread_config(run_id)
+    snapshot = graph.get_state(config)
+    if not snapshot.values:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if "create_jira_issues" not in snapshot.next:
+        raise HTTPException(status_code=409, detail="This run has no pending Jira creation action")
+    if not settings.jira_configured:
+        raise HTTPException(status_code=503, detail="Jira is not configured. Update the environment before retrying.")
+    retries = snapshot.values.get("retry_counts", {}).get("jira_creation", 0)
+    if retries >= 2:
+        raise HTTPException(status_code=409, detail="Jira retry limit reached; human investigation is required")
+    graph.update_state(
+        config,
+        {"retry_counts": {**snapshot.values.get("retry_counts", {}), "jira_creation": retries + 1}, "status": "running"},
+    )
+    try:
+        graph.invoke(None, config=config)
+    except Exception:  # noqa: BLE001 - preserve checkpoint; API response includes only safe diagnostic
+        _record_workflow_failure(
+            run_id,
+            "JIRA_ISSUE_CREATION_FAILED",
+            "Jira issue creation failed again. Inspect server logs; duplicate prevention is active for this run.",
         )
         return _run_response(run_id)
     return _run_response(run_id)
