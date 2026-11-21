@@ -20,8 +20,9 @@ The API does not execute generated code. A worker with a read-only base image an
 
 1. UI submits an idea and optional constraints to `POST /api/runs`.
 2. API validates input, creates a run ID and idempotency key, then starts the graph.
-3. Intake and requirements nodes identify known facts and missing answers. If clarification is needed, the graph pauses and returns targeted questions.
-4. The user answers; the graph resumes, produces a structured product spec, then pauses for requirements approval.
+3. The Requirements node calls OpenAI Structured Outputs when `OPENAI_API_KEY` is configured and validates the result against a Pydantic model. Otherwise, the deterministic fallback asks targeted questions and records only known facts.
+4. If important information is missing, LangGraph pauses at a clarification interrupt. The UI submits answers to `POST /api/runs/{run_id}/clarifications`; the same checkpoint resumes and updates the draft.
+5. The structured requirements are returned with open questions/assumptions visible. The graph pauses at a requirements approval interrupt; `POST /api/runs/{run_id}/requirements/approval` approves, requests bounded changes, or rejects the draft.
 5. Design and architecture nodes produce validated JSON specs and a preview. Human approval gates Jira creation.
 6. Jira service creates the epic, stories, and tasks using external issue IDs stored in state. Retry uses idempotency checks to avoid duplicates.
 7. Coding iterates over approved tasks, inspecting current files before planning and editing. Each task has its own branch/commit intent and bounded repair counter.
@@ -38,7 +39,7 @@ The implementation starts with `backend/app/workflow/state.py`. It is intentiona
 | Field group | State content |
 |---|---|
 | Identity/input | `run_id`, `idea`, `constraints`, `created_at`, `idempotency_key` |
-| Product | `clarification_questions`, `clarification_answers`, `requirements`, `requirements_approved` |
+| Product | `clarification_questions`, `clarification_answers`, `clarification_round`, `requirements`, `requirements_approved`, `requirements_feedback`, `requirements_revision_count`, `approval_decision` |
 | Design/architecture | `design_spec`, `design_approved`, `architecture`, `architecture_approved` |
 | Planning | `jira_project_key`, `jira_epic`, `stories`, `engineering_tasks`, external issue IDs |
 | Coding | `implementation_plan`, `workspace`, `generated_files`, `repository`, `branch`, `commits`, `pull_request` |
@@ -52,10 +53,11 @@ Large file contents and tool logs belong in object storage/workspace; state stor
 
 | Node | Type | Purpose / routes |
 |---|---|---|
-| `intake` | Deterministic + schema validation | Normalize input, create run identity, identify missing mandatory intake fields |
-| `clarify` | LLM-driven question drafting | Ask only blocking questions; route back to requirements when answered |
-| `requirements` | LLM-driven structured extraction | Problem, users, requirements, pages, constraints, acceptance criteria |
-| `approve_requirements` | Human interrupt | Resume on approve/edit/reject; approval gates design/Jira work |
+| `initialize_run` | Deterministic | Normalize state, initialize run timestamps and counters |
+| `draft_requirements` | OpenAI Structured Outputs + Pydantic validation; deterministic no-key fallback | Produce problem, users, functionality, non-functional requirements, pages, constraints, acceptance criteria, assumptions, missing information, and targeted questions |
+| `prepare_clarification` / `collect_clarification` | Deterministic + LangGraph interrupt | Persist waiting status, collect answers, resume the same thread; maximum two clarification rounds |
+| `prepare_approval` / `approve_requirements` | Deterministic + LangGraph interrupt | Present the structured draft; approve, reject, or request bounded changes |
+| `complete_requirements` / `reject_or_escalate` | Deterministic | Record decision or stop after rejection/revision limit |
 | `design` | LLM-driven structured design | Pages, flows, layout, components, responsive/error/empty states, tokens |
 | `approve_design` | Human interrupt | Gate Jira planning and downstream cost |
 | `architecture` | LLM-supported, deterministic validation | Tech boundaries, APIs, repo structure, testing and release strategy |
@@ -70,7 +72,7 @@ Large file contents and tool logs belong in object storage/workspace; state stor
 | `deploy` / `health_check` | Deterministic API nodes | Deploy, poll, verify URL; diagnose failures |
 | `complete` / `failed` | Deterministic | Terminal result and final event |
 
-Conditional edges route based on missing answers, approval decisions, integration errors, and check outcomes. Transient API/model errors use limited exponential retry; validation errors return to the producing node; repair loops are separately capped (default 2). A persistent checkpointer enables resume using `run_id` as the thread ID. Local development may use `MemorySaver`; deployed environments must use PostgreSQL checkpointer.
+Conditional edges route based on missing answers and approval decisions. The requirements node retries at most once after a model error; clarification rounds and human-requested revisions are capped at two. A persistent checkpointer enables resume using `run_id` as the thread ID. Local development uses `MemorySaver`; deployed environments must use PostgreSQL checkpointer. API state reads come from the graph checkpoint, not a separate process-local run map.
 
 ## 5. Integrations and tool policy
 
@@ -93,8 +95,8 @@ Conditional edges route based on missing answers, approval decisions, integratio
 
 ## 7. Milestones
 
-1. **Architecture + repository skeleton** — docs, typed state, FastAPI and React shells, integration interfaces, Docker Compose, smoke checks. (Current)
-2. **Idea → requirements** — LLM adapter, clarification loop, structured requirements, approval interrupt, persisted runs.
+1. **Architecture + repository skeleton** — docs, typed state, FastAPI and React shells, integration interfaces, Docker Compose, smoke checks. (Complete)
+2. **Idea → requirements** — OpenAI structured-output adapter, no-key fallback, clarification loop, validated requirements, approval interrupt, resumable run APIs. (Current)
 3. **Requirements → design** — structured design, preview, states/responsive specs, approval.
 4. **Design → Jira** — real Jira API integration, dedupe, epic/story/task relationships, integration tests using mocks.
 5. **Jira task → generated code** — architecture plan, workspace abstraction, repository-aware task loop.
