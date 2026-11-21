@@ -32,7 +32,7 @@ The API does not execute generated code. A worker with a read-only base image an
 12. GitHub service creates/updates the repository, pushes the branch, opens a PR, and reads required checks. Human approval is required before consequential pushes/merges according to configured policy.
 13. After deployment approval, the provider adapter deploys, polls status, performs a health check, then returns the URL. Failures route to diagnosis; no failed deployment is marked successful.
 
-The UI subscribes to run events (SSE planned after the first vertical slice) and also supports polling. Every transition emits a timestamped event so refreshes and resumed runs show accurate progress.
+The UI subscribes to run events (SSE planned after the first vertical slice) and also supports polling. The browser stores the active run ID and restores the checkpoint through the API on refresh. Local API runs use a permission-restricted SQLite checkpoint; Docker Compose uses Postgres. A one-time `/api/runs/import` endpoint migrates an explicitly approved Milestone 3 response into the new graph and resumes at Jira planning.
 
 ## 3. LangGraph state contract
 
@@ -78,7 +78,7 @@ Large file contents and tool logs belong in object storage/workspace; state stor
 | `deploy` / `health_check` | Deterministic API nodes | Deploy, poll, verify URL; diagnose failures |
 | `complete` / `failed` | Deterministic | Terminal result and final event |
 
-Conditional edges route based on missing answers and approval decisions. Requirements and design generation each retry at most once after a model error; clarification rounds and human-requested revisions are capped at two per artifact. A persistent checkpointer enables resume using `run_id` as the thread ID. Local development uses `MemorySaver`; deployed environments must use PostgreSQL checkpointer. API state reads come from the graph checkpoint, not a separate process-local run map.
+Conditional edges route based on missing answers and approval decisions. Requirements, design, and Jira plan generation each retry at most once after a model error; clarification rounds and human-requested revisions are capped at two per artifact. A persistent checkpointer enables resume using `run_id` as the thread ID. Local development uses `SqliteSaver`; Docker Compose uses `PostgresSaver`. `MemorySaver` is reserved for tests and explicit ephemeral development. API state reads come from the graph checkpoint, not a separate process-local run map.
 
 ## 5. Integrations and tool policy
 
