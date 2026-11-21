@@ -53,8 +53,15 @@ def test_graph_pauses_for_clarification_then_pauses_for_approval() -> None:
     assert approval.values["requirements"]["users"] == ["Local shoppers"]
 
     graph.invoke(Command(resume={"decision": "approved", "actor": "test-user"}), config=config)
+    design_review = graph.get_state(config)
+    assert design_review.values["requirements_approved"] is True
+    assert design_review.values["status"] == "waiting_for_user"
+    assert "approve_design" in design_review.next
+    assert design_review.values["design_spec"]["pages"]
+
+    graph.invoke(Command(resume={"decision": "approved", "actor": "test-user"}), config=config)
     completed = graph.get_state(config)
-    assert completed.values["requirements_approved"] is True
+    assert completed.values["design_approved"] is True
     assert completed.values["status"] == "completed"
     assert completed.values["approval_requests"][-1]["actor"] == "test-user"
 
