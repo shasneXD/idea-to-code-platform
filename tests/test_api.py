@@ -1,6 +1,6 @@
 from fastapi.testclient import TestClient
 
-from app.main import app
+from app.main import app, settings
 
 
 def test_health_endpoint() -> None:
@@ -83,6 +83,70 @@ def test_jira_plan_changes_require_feedback() -> None:
         json={"decision": "changes_requested", "feedback": "  "},
     )
     assert response.status_code == 422
+
+
+def test_approved_milestone_three_backup_imports_without_reapproval() -> None:
+    client = TestClient(app)
+    backup = {
+        "run_id": "legacy-run-123",
+        "idea": "Create a website for my flower shop",
+        "constraints": [],
+        "requirements": {
+            "problem": "Create a flower shop website.",
+            "product_objective": "Help local customers discover flower arrangements.",
+            "users": ["Local customers"],
+            "functional_requirements": ["Customers can browse arrangements."],
+            "acceptance_criteria": ["Customers can browse the catalog."],
+        },
+        "requirements_approved": True,
+        "design_spec": {"summary": "A botanical floral storefront", "pages": []},
+        "design_approved": True,
+        "approval_requests": [
+            {"approval_type": "requirements", "decision": "approved", "requested_at": "2026-01-01"},
+            {"approval_type": "design", "decision": "approved", "requested_at": "2026-01-01"},
+        ],
+        "events": [],
+        "next_nodes": [],
+        "pending_action": None,
+    }
+    imported = client.post("/api/runs/import", json=backup)
+    assert imported.status_code == 201
+    assert imported.json()["run_id"] == backup["run_id"]
+    assert imported.json()["requirements_approved"] is True
+    assert imported.json()["design_approved"] is True
+    assert imported.json()["pending_action"]["kind"] == "jira_plan_approval"
+
+
+def test_import_rejects_unapproved_legacy_state() -> None:
+    client = TestClient(app)
+    response = client.post(
+        "/api/runs/import",
+        json={
+            "run_id": "legacy-run-unapproved",
+            "idea": "Create a flower shop website",
+            "requirements": {"problem": "A flower site"},
+            "requirements_approved": True,
+            "design_spec": {"summary": "A site"},
+            "design_approved": True,
+            "approval_requests": [],
+        },
+    )
+    assert response.status_code == 422
+
+
+def test_api_checkpoint_survives_backend_restart(monkeypatch, tmp_path) -> None:
+    checkpoint_path = tmp_path / "runs.sqlite"
+    monkeypatch.setattr(settings, "checkpoint_backend", "sqlite")
+    monkeypatch.setattr(settings, "checkpoint_sqlite_path", str(checkpoint_path))
+    with TestClient(app) as first_process:
+        created = first_process.post(
+            "/api/runs", json={"idea": "Create a website for my flower shop"}
+        ).json()
+    with TestClient(app) as restarted_process:
+        restored = restarted_process.get(f"/api/runs/{created['run_id']}")
+    assert restored.status_code == 200
+    assert restored.json()["idea"] == "Create a website for my flower shop"
+    assert restored.json()["pending_action"]["kind"] == "clarification"
 
 
 def test_clarification_rejects_missing_answers_and_wrong_stage() -> None:
