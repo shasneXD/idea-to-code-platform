@@ -1,7 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 const stages = ['Requirements', 'Design', 'Jira plan', 'Code', 'Review', 'Deploy']
 const apiBase = import.meta.env.VITE_API_URL ?? 'http://localhost:8000'
+const LAST_RUN_KEY = 'idea-to-code:last-run-id'
+const LAST_IDEA_KEY = 'idea-to-code:last-idea'
 
 type Clarification = { id: string; question: string; why_it_matters: string }
 type RequirementDraft = {
@@ -70,12 +72,34 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export default function App() {
-  const [idea, setIdea] = useState('')
+  const [idea, setIdea] = useState(() => window.localStorage.getItem(LAST_IDEA_KEY) ?? '')
   const [run, setRun] = useState<Run | null>(null)
   const [answers, setAnswers] = useState<Record<string, string>>({})
   const [feedback, setFeedback] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+
+  useEffect(() => {
+    let active = true
+    const runId = window.localStorage.getItem(LAST_RUN_KEY)
+    if (runId) {
+      request<Run>(`/api/runs/${encodeURIComponent(runId)}`)
+        .then(savedRun => { if (active) setRun(savedRun) })
+        .catch(() => { if (active) setError('Your saved run could not be restored. Check that the API is running; its checkpoint remains on disk.') })
+    }
+    return () => { active = false }
+  }, [])
+
+  useEffect(() => {
+    if (run) {
+      window.localStorage.setItem(LAST_RUN_KEY, run.run_id)
+      window.localStorage.setItem(LAST_IDEA_KEY, run.idea)
+    }
+  }, [run])
+
+  useEffect(() => {
+    if (!run) window.localStorage.setItem(LAST_IDEA_KEY, idea)
+  }, [idea, run])
 
   async function startRun(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -182,6 +206,27 @@ export default function App() {
     }
   }
 
+  async function importBackup(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    if (!file) return
+    setBusy(true)
+    setError('')
+    try {
+      const backup = JSON.parse(await file.text()) as object
+      const restored = await request<Run>('/api/runs/import', {
+        method: 'POST',
+        body: JSON.stringify(backup),
+      })
+      setRun(restored)
+      setIdea(restored.idea)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not import the saved run')
+    } finally {
+      event.target.value = ''
+      setBusy(false)
+    }
+  }
+
   const needsClarification = run?.pending_action?.kind === 'clarification'
   const needsApproval = run?.pending_action?.kind === 'requirements_approval'
   const needsDesignApproval = run?.pending_action?.kind === 'design_approval'
@@ -201,6 +246,7 @@ export default function App() {
         <textarea id="idea" value={idea} onChange={event => setIdea(event.target.value)} minLength={8} maxLength={4000} placeholder="For example: Create a website for my flower shop, where customers can browse seasonal bouquets and place an order…" required />
         <div className="form-footer"><span>Start with the rough idea. We’ll clarify the details together.</span><button disabled={busy || idea.trim().length < 8}>{busy ? 'Starting…' : <>Start building <span>↗</span></>}</button></div>
       </form>
+      <label className="restore-run">Have an approved run backup? Restore it here<input type="file" accept="application/json,.json" onChange={importBackup} disabled={busy} /></label>
       {error && <p className="error" role="alert">{error}</p>}
       {run && <section className="run-card" aria-live="polite">
         <div className="run-heading"><div><div className="eyebrow">REQUIREMENTS WORKFLOW</div><h2>{run.idea}</h2><p>Run ID <code>{run.run_id}</code></p></div><div className="run-state"><span>{run.status.replaceAll('_', ' ')}</span><small>Stage: {run.current_stage}</small></div></div>
