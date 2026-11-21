@@ -17,6 +17,7 @@ services:
     build: ./backend
     environment:
       APP_ENV: development
+      CHECKPOINT_BACKEND: postgres
       WEB_ORIGIN: http://localhost:5173
       DATABASE_URL: postgresql://idea:idea@db:5432/idea_to_code
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
