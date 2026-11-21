@@ -1,0 +1,85 @@
+from __future__ import annotations
+
+from typing import Any, Literal, NotRequired, TypedDict
+
+Stage = Literal[
+    "intake",
+    "clarification",
+    "requirements",
+    "design",
+    "planning",
+    "architecture",
+    "coding",
+    "verification",
+    "github",
+    "deployment",
+    "complete",
+]
+RunStatus = Literal["queued", "running", "waiting_for_user", "failed", "completed"]
+
+
+class WorkflowEvent(TypedDict):
+    timestamp: str
+    stage: Stage
+    message: str
+    kind: Literal["info", "approval", "warning", "error"]
+
+
+class ErrorRecord(TypedDict):
+    code: str
+    message: str
+    retryable: bool
+    stage: Stage
+    detail: NotRequired[str]
+
+
+class ApprovalRecord(TypedDict):
+    approval_type: str
+    decision: Literal["pending", "approved", "changes_requested", "rejected"]
+    requested_at: str
+    decided_at: NotRequired[str]
+    actor: NotRequired[str]
+    artifact_hash: NotRequired[str]
+
+
+class WorkflowState(TypedDict, total=False):
+    """Checkpointed graph state. Large payloads live in storage; state holds references."""
+
+    run_id: str
+    idempotency_key: str
+    idea: str
+    constraints: list[str]
+    created_at: str
+    current_stage: Stage
+    status: RunStatus
+    clarification_questions: list[str]
+    clarification_answers: dict[str, str]
+    requirements: dict[str, Any]
+    requirements_approved: bool
+    design_spec: dict[str, Any]
+    design_approved: bool
+    architecture: dict[str, Any]
+    architecture_approved: bool
+    jira_project_key: str
+    jira_epic: dict[str, Any]
+    stories: list[dict[str, Any]]
+    engineering_tasks: list[dict[str, Any]]
+    implementation_plan: list[dict[str, Any]]
+    workspace: dict[str, Any]
+    generated_files: list[dict[str, Any]]
+    repository: dict[str, Any]
+    branch: str
+    commits: list[dict[str, Any]]
+    pull_request: dict[str, Any]
+    test_results: dict[str, Any]
+    lint_results: dict[str, Any]
+    typecheck_results: dict[str, Any]
+    build_result: dict[str, Any]
+    acceptance_criteria_results: list[dict[str, Any]]
+    deployment_approval: bool
+    deployment: dict[str, Any]
+    health_check: dict[str, Any]
+    approval_requests: list[ApprovalRecord]
+    events: list[WorkflowEvent]
+    errors: list[ErrorRecord]
+    retry_counts: dict[str, int]
