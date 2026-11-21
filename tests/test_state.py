@@ -2,6 +2,7 @@ from langgraph.types import Command
 
 from app.services.requirements_generator import LocalRequirementsGenerator
 from app.workflow.graph import build_graph
+from app.workflow.jira_plan import JiraPlan
 from app.workflow.state import WorkflowState
 
 
@@ -20,6 +21,17 @@ def _initial_state(run_id: str = "run-test") -> WorkflowState:
     }
 
 
+class FakeJiraClient:
+    def create_plan(self, *, run_id: str, plan: JiraPlan) -> dict:
+        return {
+            "project_key": "TEST",
+            "jira_base_url": "https://example.atlassian.net",
+            "epic": {"key": "TEST-1", "summary": plan.epic_summary},
+            "stories": [],
+            "issue_count": 1,
+        }
+
+
 def test_local_requirements_ask_targeted_questions_without_inventing_details() -> None:
     draft = LocalRequirementsGenerator().generate(
         idea="Create a website for a flower shop",
@@ -33,7 +45,10 @@ def test_local_requirements_ask_targeted_questions_without_inventing_details() -
 
 
 def test_graph_pauses_for_clarification_then_pauses_for_approval() -> None:
-    graph = build_graph(requirements_generator=LocalRequirementsGenerator())
+    graph = build_graph(
+        requirements_generator=LocalRequirementsGenerator(),
+        jira_client_factory=FakeJiraClient,
+    )
     config = {"configurable": {"thread_id": "run-resume"}}
     graph.invoke(_initial_state("run-resume"), config=config)
     waiting = graph.get_state(config)
@@ -60,9 +75,16 @@ def test_graph_pauses_for_clarification_then_pauses_for_approval() -> None:
     assert design_review.values["design_spec"]["pages"]
 
     graph.invoke(Command(resume={"decision": "approved", "actor": "test-user"}), config=config)
+    jira_review = graph.get_state(config)
+    assert jira_review.values["design_approved"] is True
+    assert jira_review.values["status"] == "waiting_for_user"
+    assert "approve_jira_plan" in jira_review.next
+    assert jira_review.values["jira_plan"]["stories"]
+
+    graph.invoke(Command(resume={"decision": "approved", "actor": "test-user"}), config=config)
     completed = graph.get_state(config)
-    assert completed.values["design_approved"] is True
     assert completed.values["status"] == "completed"
+    assert completed.values["jira_issue_map"]["epic"]["key"] == "TEST-1"
     assert completed.values["approval_requests"][-1]["actor"] == "test-user"
 
 
