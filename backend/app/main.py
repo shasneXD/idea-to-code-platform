@@ -251,7 +251,7 @@ def import_approved_run(request: ImportRunRequest) -> dict:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     graph.update_state(config, imported, as_node="approve_design")
     try:
-        graph.invoke(None, config=config)
+        graph.invoke(Command(goto="draft_jira_plan"), config=config)
     except Exception:  # noqa: BLE001 - the checkpoint remains available for a safe retry
         logger.exception("jira_plan_generation_failed", extra={"run_id": request.run_id})
         _record_workflow_failure(
@@ -270,8 +270,6 @@ def retry_jira_plan_generation(run_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Run not found")
     if not any(error.get("code") == "JIRA_PLAN_GENERATION_FAILED" for error in snapshot.values.get("errors", [])):
         raise HTTPException(status_code=409, detail="This run has no failed Jira planning step to retry")
-    if "draft_jira_plan" not in snapshot.next:
-        raise HTTPException(status_code=409, detail="The Jira planning step is not pending; human investigation is required")
     retries = snapshot.values.get("retry_counts", {}).get("jira_plan_generation", 0)
     if retries >= 2:
         raise HTTPException(status_code=409, detail="Jira planning retry limit reached; human investigation is required")
@@ -282,7 +280,7 @@ def retry_jira_plan_generation(run_id: str) -> dict:
     ]
     graph.update_state(config, {"status": "running", "errors": remaining_errors, "retry_counts": retry_counts})
     try:
-        graph.invoke(None, config=config)
+        graph.invoke(Command(goto="draft_jira_plan"), config=config)
     except Exception:  # noqa: BLE001 - preserve checkpoint and avoid exposing provider details
         logger.exception("jira_plan_generation_retry_failed", extra={"run_id": run_id, "attempt": retries + 1})
         _record_workflow_failure(
