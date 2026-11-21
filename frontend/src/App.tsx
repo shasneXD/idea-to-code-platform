@@ -29,8 +29,13 @@ type DesignSpec = {
   assumptions: string[]
   open_questions: string[]
 }
+type JiraTask = { summary: string; description: string; acceptance_criteria: string[] }
+type JiraStory = { summary: string; description: string; acceptance_criteria: string[]; tasks: JiraTask[] }
+type JiraPlan = { epic_summary: string; epic_description: string; stories: JiraStory[]; planning_notes: string[] }
+type JiraIssue = { key: string; summary: string; tasks?: JiraIssue[] }
+type JiraIssueMap = { project_key: string; jira_base_url: string; epic: JiraIssue; stories: JiraIssue[]; issue_count: number }
 type PendingAction = {
-  kind: 'clarification' | 'requirements_approval' | 'design_approval'
+  kind: 'clarification' | 'requirements_approval' | 'design_approval' | 'jira_plan_approval'
   questions?: Clarification[]
 }
 type Run = {
@@ -41,8 +46,13 @@ type Run = {
   requirements?: RequirementDraft
   design_spec?: DesignSpec
   design_approved?: boolean
+  jira_plan?: JiraPlan
+  jira_plan_approved?: boolean
+  jira_issue_map?: JiraIssueMap
   clarification_questions: Clarification[]
   pending_action: PendingAction | null
+  integrations?: { jira_configured: boolean; jira_project_key?: string }
+  next_nodes?: string[]
   errors?: { code: string; message: string }[]
 }
 
@@ -141,10 +151,43 @@ export default function App() {
     }
   }
 
+  async function decideJiraPlan(decision: 'approved' | 'changes_requested' | 'rejected') {
+    if (!run) return
+    setBusy(true)
+    setError('')
+    try {
+      const updated = await request<Run>(`/api/runs/${run.run_id}/jira/approval`, {
+        method: 'POST',
+        body: JSON.stringify({ decision, feedback }),
+      })
+      setRun(updated)
+      setFeedback('')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not update the Jira plan')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function retryJira() {
+    if (!run) return
+    setBusy(true)
+    setError('')
+    try {
+      setRun(await request<Run>(`/api/runs/${run.run_id}/jira/retry`, { method: 'POST' }))
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not retry Jira creation')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const needsClarification = run?.pending_action?.kind === 'clarification'
   const needsApproval = run?.pending_action?.kind === 'requirements_approval'
   const needsDesignApproval = run?.pending_action?.kind === 'design_approval'
-  const activeStage = run?.current_stage === 'design' ? 1 : 0
+  const needsJiraApproval = run?.pending_action?.kind === 'jira_plan_approval'
+  const stageIndex: Record<string, number> = { requirements: 0, clarification: 0, design: 1, planning: 2, architecture: 2, coding: 3, verification: 4, github: 4, deployment: 5, complete: 5 }
+  const activeStage = run ? (stageIndex[run.current_stage] ?? 0) : 0
 
   return <main className="shell">
     <header className="topbar"><a className="brand" href="/" aria-label="Idea to Code home"><span className="brand-icon">✳</span> idea<span>to</span>code</a><span className="status-pill"><i /> WORKSPACE READY</span></header>
@@ -217,7 +260,38 @@ export default function App() {
           <div className="approval-actions"><button className="action-button" disabled={busy} onClick={() => decideDesign('approved')}>Approve design</button><button className="secondary-button" disabled={busy || !feedback.trim()} onClick={() => decideDesign('changes_requested')}>Request changes</button><button className="text-button" disabled={busy} onClick={() => decideDesign('rejected')}>Reject design</button></div>
         </section>}
 
-        {run.status === 'completed' && <p className="completion-note">Design approved. This run is ready for Jira planning.</p>}
+        {run.jira_plan && <section className="jira-panel">
+          <div className="eyebrow">JIRA DELIVERY PLAN</div>
+          <h3>{run.jira_plan.epic_summary}</h3>
+          <p>{run.jira_plan.epic_description}</p>
+          {run.jira_plan.stories.map((story, index) => <article className="jira-story" key={`${index}-${story.summary}`}>
+            <div><span className="jira-index">STORY {String(index + 1).padStart(2, '0')}</span><h4>{story.summary}</h4></div>
+            <p>{story.description}</p>
+            <RequirementList title="Acceptance criteria" values={story.acceptance_criteria} />
+            <div className="jira-tasks"><strong>Engineering tasks</strong>{story.tasks.map((task, taskIndex) => <div className="jira-task" key={`${taskIndex}-${task.summary}`}><strong>{task.summary}</strong><p>{task.description}</p><ul>{task.acceptance_criteria.map((criterion, criterionIndex) => <li key={`${criterionIndex}-${criterion}`}>{criterion}</li>)}</ul></div>)}</div>
+          </article>)}
+          <RequirementList title="Planning notes" values={run.jira_plan.planning_notes} />
+          {needsJiraApproval && <section className="review-panel jira-approval">
+            <h3>Review before creating Jira issues</h3>
+            <p>This will create one epic, {run.jira_plan.stories.length} stories, and their engineering subtasks in the configured sample project.</p>
+            {!run.integrations?.jira_configured && <p className="integration-notice">Jira is not configured yet. Add JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN, and JIRA_PROJECT_KEY to the backend .env, then restart it. The plan stays saved while you configure access.</p>}
+            <label className="question"><strong>Request plan changes</strong><small>Explain any scope or acceptance-criteria changes.</small><textarea value={feedback} onChange={event => setFeedback(event.target.value)} placeholder="Optional unless requesting changes" /></label>
+            <div className="approval-actions"><button className="action-button" disabled={busy || !run.integrations?.jira_configured} onClick={() => decideJiraPlan('approved')}>Approve and create Jira issues</button><button className="secondary-button" disabled={busy || !feedback.trim()} onClick={() => decideJiraPlan('changes_requested')}>Request changes</button><button className="text-button" disabled={busy} onClick={() => decideJiraPlan('rejected')}>Reject plan</button></div>
+          </section>}
+        </section>}
+
+        {run.jira_issue_map && <section className="jira-panel jira-created">
+          <div className="eyebrow">JIRA ISSUES CREATED · {run.jira_issue_map.issue_count} ITEMS</div>
+          <h3>Project {run.jira_issue_map.project_key}</h3>
+          <JiraIssueLink baseUrl={run.jira_issue_map.jira_base_url} issue={run.jira_issue_map.epic} label="EPIC" />
+          {run.jira_issue_map.stories.map((story, index) => <article className="jira-created-story" key={story.key}>
+            <JiraIssueLink baseUrl={run.jira_issue_map!.jira_base_url} issue={story} label={`STORY ${String(index + 1).padStart(2, '0')}`} />
+            {story.tasks?.map(task => <JiraIssueLink key={task.key} baseUrl={run.jira_issue_map!.jira_base_url} issue={task} label="TASK" />)}
+          </article>)}
+        </section>}
+
+        {run.status === 'completed' && !run.jira_issue_map && <p className="completion-note">Design approved. This run is ready for Jira planning.</p>}
+        {run.status === 'failed' && run.next_nodes?.includes('create_jira_issues') && <button className="secondary-button retry-button" disabled={busy || !run.integrations?.jira_configured} onClick={retryJira}>{busy ? 'Retrying…' : 'Retry Jira creation'}</button>}
         {run.status === 'failed' && <p className="error" role="alert">{run.errors?.[run.errors.length - 1]?.message ?? 'The workflow failed. Review its error details before continuing.'}</p>}
       </section>}
     </section>
@@ -233,4 +307,8 @@ function RequirementList({ title, values }: { title: string; values: string[] })
 function DesignList({ title, values }: { title: string; values: string[] }) {
   if (!values.length) return null
   return <div className="requirement-list"><strong>{title}</strong><ul>{values.map((value, index) => <li key={`${title}-${index}`}>{value}</li>)}</ul></div>
+}
+
+function JiraIssueLink({ baseUrl, issue, label }: { baseUrl: string; issue: JiraIssue; label: string }) {
+  return <div className="jira-issue-link"><span className="jira-index">{label}</span><a href={`${baseUrl.replace(/\/$/, '')}/browse/${encodeURIComponent(issue.key)}`} target="_blank" rel="noreferrer"><code>{issue.key}</code> {issue.summary} ↗</a></div>
 }
