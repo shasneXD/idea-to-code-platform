@@ -9,11 +9,15 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy, interrupt
 
+from app.config import settings
 from app.services.design_generator import DesignGenerator, get_design_generator
+from app.services.jira_client import JiraRestClient
+from app.services.jira_plan_generator import JiraPlanGenerator, get_jira_plan_generator
 from app.services.requirements_generator import (
     RequirementsGenerator,
     get_requirements_generator,
 )
+from app.workflow.jira_plan import JiraPlan
 from app.workflow.state import WorkflowState
 
 
@@ -34,10 +38,14 @@ def build_graph(
     checkpointer: Any | None = None,
     requirements_generator: RequirementsGenerator | None = None,
     design_generator: DesignGenerator | None = None,
+    jira_plan_generator: JiraPlanGenerator | None = None,
+    jira_client_factory: Any | None = None,
 ):
-    """Build a resumable requirements-to-design graph with independent approval gates."""
+    """Build a resumable requirements, design, and Jira planning workflow."""
     requirements_agent = requirements_generator or get_requirements_generator()
     design_agent = design_generator or get_design_generator()
+    jira_planner = jira_plan_generator or get_jira_plan_generator()
+    jira_client_builder = jira_client_factory or JiraRestClient
     graph = StateGraph(WorkflowState)
 
     def initialize_run(state: WorkflowState) -> dict[str, Any]:
@@ -253,19 +261,116 @@ def build_graph(
 
     def route_after_design_approval(
         state: WorkflowState,
-    ) -> Literal["complete", "revise", "reject"]:
+    ) -> Literal["planning", "revise", "reject"]:
         decision = state.get("design_approval_decision")
         if decision == "approved":
-            return "complete"
+            return "planning"
         if decision == "changes_requested" and state.get("design_revision_count", 0) <= 2:
             return "revise"
         return "reject"
 
-    def complete_design(state: WorkflowState) -> dict[str, Any]:
+    def draft_jira_plan(state: WorkflowState) -> dict[str, Any]:
+        plan = jira_planner.generate(
+            idea=state["idea"],
+            requirements=state.get("requirements", {}),
+            design=state.get("design_spec", {}),
+            feedback=state.get("jira_plan_feedback", ""),
+        )
         return {
-            "current_stage": "design",
+            "jira_plan": plan.model_dump(mode="json"),
+            "jira_project_key": settings.jira_project_key or "",
+            "current_stage": "planning",
+            "status": "running",
+            "events": [_event("planning", "Prepared a draft Jira epic, stories, and engineering tasks.")],
+        }
+
+    def prepare_jira_approval(state: WorkflowState) -> dict[str, Any]:
+        return {
+            "current_stage": "planning",
+            "status": "waiting_for_user",
+            "approval_requests": [
+                *state.get("approval_requests", []),
+                {
+                    "approval_type": "jira_plan",
+                    "decision": "pending",
+                    "requested_at": _utc_now(),
+                    "artifact_hash": _artifact_hash(state.get("jira_plan", {})),
+                },
+            ],
+            "events": [_event("planning", "Jira plan is ready for review before creating issues.", "approval")],
+        }
+
+    def approve_jira_plan(state: WorkflowState) -> dict[str, Any]:
+        decision = interrupt(
+            {
+                "kind": "jira_plan_approval",
+                "jira_plan": state.get("jira_plan", {}),
+                "choices": ["approved", "changes_requested", "rejected"],
+            }
+        )
+        approvals = list(state.get("approval_requests", []))
+        if approvals:
+            approvals[-1] = {
+                **approvals[-1],
+                "decision": decision["decision"],
+                "decided_at": _utc_now(),
+                "actor": decision.get("actor", "user"),
+            }
+        result: dict[str, Any] = {
+            "approval_requests": approvals,
+            "jira_plan_decision": decision["decision"],
+            "jira_plan_approved": decision["decision"] == "approved",
+            "jira_plan_feedback": decision.get("feedback", ""),
+            "status": "running",
+        }
+        if decision["decision"] == "changes_requested":
+            result["jira_plan_revision_count"] = state.get("jira_plan_revision_count", 0) + 1
+            result["events"] = [_event("planning", "Reviewer requested a bounded Jira plan revision.", "warning")]
+        else:
+            result["events"] = [_event("planning", f"Jira plan {decision['decision']} by reviewer.", "approval")]
+        return result
+
+    def route_after_jira_approval(state: WorkflowState) -> Literal["create", "revise", "reject"]:
+        decision = state.get("jira_plan_decision")
+        if decision == "approved":
+            return "create"
+        if decision == "changes_requested" and state.get("jira_plan_revision_count", 0) <= 2:
+            return "revise"
+        return "reject"
+
+    def create_jira_issues(state: WorkflowState) -> dict[str, Any]:
+        client = jira_client_builder()
+        created = client.create_plan(
+            run_id=state["run_id"], plan=JiraPlan.model_validate(state["jira_plan"])
+        )
+        return {
+            "jira_issue_map": created,
+            "current_stage": "planning",
             "status": "completed",
-            "events": [_event("design", "Approved design saved; ready for Jira planning milestone.")],
+            "events": [
+                _event("planning", f"Created Jira epic, {len(created['stories'])} stories, and linked tasks.")
+            ],
+        }
+
+    def jira_plan_rejected(state: WorkflowState) -> dict[str, Any]:
+        decision = state.get("jira_plan_decision", "rejected")
+        if decision == "changes_requested":
+            return {
+                "status": "failed",
+                "errors": [
+                    *state.get("errors", []),
+                    {
+                        "code": "JIRA_PLAN_REVISION_LIMIT",
+                        "message": "The Jira plan still needs changes after two automated revision passes.",
+                        "retryable": False,
+                        "stage": "planning",
+                    },
+                ],
+                "events": [_event("planning", "Revision limit reached; human follow-up is required.", "error")],
+            }
+        return {
+            "status": "rejected",
+            "events": [_event("planning", "Jira plan was rejected; no Jira issues were created.", "warning")],
         }
 
     def design_rejected(state: WorkflowState) -> dict[str, Any]:
@@ -300,7 +405,11 @@ def build_graph(
     graph.add_node("draft_design", draft_design, retry_policy=RetryPolicy(max_attempts=2))
     graph.add_node("prepare_design_approval", prepare_design_approval)
     graph.add_node("approve_design", approve_design)
-    graph.add_node("complete_design", complete_design)
+    graph.add_node("draft_jira_plan", draft_jira_plan, retry_policy=RetryPolicy(max_attempts=2))
+    graph.add_node("prepare_jira_approval", prepare_jira_approval)
+    graph.add_node("approve_jira_plan", approve_jira_plan)
+    graph.add_node("create_jira_issues", create_jira_issues, retry_policy=RetryPolicy(max_attempts=2))
+    graph.add_node("jira_plan_rejected", jira_plan_rejected)
     graph.add_node("design_rejected", design_rejected)
 
     graph.add_edge(START, "initialize_run")
@@ -324,9 +433,17 @@ def build_graph(
     graph.add_conditional_edges(
         "approve_design",
         route_after_design_approval,
-        {"complete": "complete_design", "revise": "draft_design", "reject": "design_rejected"},
+        {"planning": "draft_jira_plan", "revise": "draft_design", "reject": "design_rejected"},
     )
-    graph.add_edge("complete_design", END)
+    graph.add_edge("draft_jira_plan", "prepare_jira_approval")
+    graph.add_edge("prepare_jira_approval", "approve_jira_plan")
+    graph.add_conditional_edges(
+        "approve_jira_plan",
+        route_after_jira_approval,
+        {"create": "create_jira_issues", "revise": "draft_jira_plan", "reject": "jira_plan_rejected"},
+    )
+    graph.add_edge("create_jira_issues", END)
+    graph.add_edge("jira_plan_rejected", END)
     graph.add_edge("requirements_rejected", END)
     graph.add_edge("design_rejected", END)
     return graph.compile(checkpointer=checkpointer if checkpointer is not None else MemorySaver())
