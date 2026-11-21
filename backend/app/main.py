@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -20,6 +21,7 @@ from app.workflow.graph import build_graph
 from app.workflow.state import ApprovalRecord, WorkflowEvent, WorkflowState
 
 graph = build_graph()
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -251,12 +253,44 @@ def import_approved_run(request: ImportRunRequest) -> dict:
     try:
         graph.invoke(None, config=config)
     except Exception:  # noqa: BLE001 - the checkpoint remains available for a safe retry
+        logger.exception("jira_plan_generation_failed", extra={"run_id": request.run_id})
         _record_workflow_failure(
             request.run_id,
             "JIRA_PLAN_GENERATION_FAILED",
             "The approved run was imported, but Jira planning could not start. Retry after checking server logs.",
         )
     return _run_response(request.run_id)
+
+
+@app.post("/api/runs/{run_id}/jira/plan/retry")
+def retry_jira_plan_generation(run_id: str) -> dict:
+    config = _thread_config(run_id)
+    snapshot = graph.get_state(config)
+    if not snapshot.values:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if not any(error.get("code") == "JIRA_PLAN_GENERATION_FAILED" for error in snapshot.values.get("errors", [])):
+        raise HTTPException(status_code=409, detail="This run has no failed Jira planning step to retry")
+    if "draft_jira_plan" not in snapshot.next:
+        raise HTTPException(status_code=409, detail="The Jira planning step is not pending; human investigation is required")
+    retries = snapshot.values.get("retry_counts", {}).get("jira_plan_generation", 0)
+    if retries >= 2:
+        raise HTTPException(status_code=409, detail="Jira planning retry limit reached; human investigation is required")
+    retry_counts = {**snapshot.values.get("retry_counts", {}), "jira_plan_generation": retries + 1}
+    remaining_errors = [
+        error for error in snapshot.values.get("errors", [])
+        if error.get("code") != "JIRA_PLAN_GENERATION_FAILED"
+    ]
+    graph.update_state(config, {"status": "running", "errors": remaining_errors, "retry_counts": retry_counts})
+    try:
+        graph.invoke(None, config=config)
+    except Exception:  # noqa: BLE001 - preserve checkpoint and avoid exposing provider details
+        logger.exception("jira_plan_generation_retry_failed", extra={"run_id": run_id, "attempt": retries + 1})
+        _record_workflow_failure(
+            run_id,
+            "JIRA_PLAN_GENERATION_FAILED",
+            "Jira plan generation failed again. Inspect the server traceback; automated retries are bounded.",
+        )
+    return _run_response(run_id)
 
 
 @app.get("/api/runs/{run_id}")
