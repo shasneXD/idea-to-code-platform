@@ -60,6 +60,12 @@ def _run_response(run_id: str) -> dict:
             "requirements": snapshot.values.get("requirements", {}),
             "choices": ["approved", "changes_requested", "rejected"],
         }
+    elif "approve_design" in snapshot.next:
+        pending_action = {
+            "kind": "design_approval",
+            "design_spec": snapshot.values.get("design_spec", {}),
+            "choices": ["approved", "changes_requested", "rejected"],
+        }
     return {
         **snapshot.values,
         "next_nodes": list(snapshot.next),
@@ -200,6 +206,38 @@ def approve_requirements(run_id: str, request: RequirementsApprovalRequest) -> d
             run_id,
             "REQUIREMENTS_APPROVAL_FAILED",
             "The requirements decision could not be saved. Review the server logs and retry.",
+        )
+        return _run_response(run_id)
+    return _run_response(run_id)
+
+
+@app.post("/api/runs/{run_id}/design/approval")
+def approve_design(run_id: str, request: RequirementsApprovalRequest) -> dict:
+    config = _thread_config(run_id)
+    snapshot = graph.get_state(config)
+    if not snapshot.values:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if "approve_design" not in snapshot.next:
+        raise HTTPException(status_code=409, detail="This run is not waiting for design approval")
+    if request.decision == "changes_requested" and not request.feedback.strip():
+        raise HTTPException(status_code=422, detail="Explain the requested design changes")
+
+    try:
+        graph.invoke(
+            Command(
+                resume={
+                    "decision": request.decision,
+                    "feedback": request.feedback.strip(),
+                    "actor": "user",
+                }
+            ),
+            config=config,
+        )
+    except Exception:  # noqa: BLE001 - persist approval workflow failures for diagnosis
+        _record_workflow_failure(
+            run_id,
+            "DESIGN_APPROVAL_FAILED",
+            "The design decision could not be saved. Review the server logs and retry.",
         )
         return _run_response(run_id)
     return _run_response(run_id)
