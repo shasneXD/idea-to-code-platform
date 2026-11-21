@@ -27,3 +27,5 @@
 .jira-issue-link a { color: #405f47; text-decoration: none; }
 .jira-issue-link a:hover { text-decoration: underline; }
 .retry-button { margin-top: .8rem; }
+.restore-run { display: flex; align-items: center; gap: 1rem; margin: .8rem 0 1.2rem; color: #6f756b; font-size: .88rem; }
+.restore-run input { max-width: 18rem; font-size: .82rem; }
