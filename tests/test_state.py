@@ -1,3 +1,4 @@
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
 from app.services.requirements_generator import LocalRequirementsGenerator
@@ -123,3 +124,33 @@ def test_human_requested_revisions_stop_after_two_passes() -> None:
     result = graph.get_state(config)
     assert result.values["status"] == "failed"
     assert result.values["errors"][-1]["code"] == "REQUIREMENTS_REVISION_LIMIT"
+
+
+def test_sqlite_checkpoint_resumes_interrupted_run_after_reopen(tmp_path) -> None:
+    checkpoint_path = tmp_path / "workflow.sqlite"
+    config = {"configurable": {"thread_id": "run-durable"}}
+    with SqliteSaver.from_conn_string(str(checkpoint_path)) as saver:
+        saver.setup()
+        graph = build_graph(checkpointer=saver, requirements_generator=LocalRequirementsGenerator())
+        graph.invoke(_initial_state("run-durable"), config=config)
+        assert "collect_clarification" in graph.get_state(config).next
+
+    with SqliteSaver.from_conn_string(str(checkpoint_path)) as reopened_saver:
+        reopened_saver.setup()
+        graph = build_graph(checkpointer=reopened_saver, requirements_generator=LocalRequirementsGenerator())
+        saved = graph.get_state(config)
+        assert saved.values["idea"] == "Create a website for a flower shop"
+        assert "collect_clarification" in saved.next
+        graph.invoke(
+            Command(
+                resume={
+                    "answers": {
+                        "audience_and_area": "Local customers",
+                        "purchase_flow": "Browse and request by phone",
+                        "fulfillment_and_brand": "Pickup",
+                    }
+                }
+            ),
+            config=config,
+        )
+        assert "approve_requirements" in graph.get_state(config).next
