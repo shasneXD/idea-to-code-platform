@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Literal, NotRequired, TypedDict
+from operator import add
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 Stage = Literal[
     "intake",
@@ -15,7 +16,9 @@ Stage = Literal[
     "deployment",
     "complete",
 ]
-RunStatus = Literal["queued", "running", "waiting_for_user", "failed", "completed"]
+RunStatus = Literal[
+    "queued", "running", "waiting_for_user", "failed", "rejected", "completed"
+]
 
 
 class WorkflowEvent(TypedDict):
@@ -52,10 +55,14 @@ class WorkflowState(TypedDict, total=False):
     created_at: str
     current_stage: Stage
     status: RunStatus
-    clarification_questions: list[str]
+    clarification_questions: list[dict[str, Any]]
+    clarification_round: int
     clarification_answers: dict[str, str]
     requirements: dict[str, Any]
     requirements_approved: bool
+    requirements_feedback: str
+    requirements_revision_count: int
+    approval_decision: Literal["approved", "changes_requested", "rejected"]
     design_spec: dict[str, Any]
     design_approved: bool
     architecture: dict[str, Any]
@@ -80,6 +87,6 @@ class WorkflowState(TypedDict, total=False):
     deployment: dict[str, Any]
     health_check: dict[str, Any]
     approval_requests: list[ApprovalRecord]
-    events: list[WorkflowEvent]
+    events: Annotated[list[WorkflowEvent], add]
     errors: list[ErrorRecord]
     retry_counts: dict[str, int]
