@@ -1,32 +1,96 @@
+from langgraph.types import Command
+
+from app.services.requirements_generator import LocalRequirementsGenerator
 from app.workflow.graph import build_graph
 from app.workflow.state import WorkflowState
 
 
-def test_state_supports_required_workflow_contract() -> None:
-    state: WorkflowState = {
-        "run_id": "run-test",
-        "idea": "Create a flower shop website",
+def _initial_state(run_id: str = "run-test") -> WorkflowState:
+    return {
+        "run_id": run_id,
+        "idempotency_key": run_id,
+        "idea": "Create a website for a flower shop",
         "current_stage": "intake",
         "status": "queued",
         "constraints": [],
+        "clarification_answers": {},
+        "events": [],
+        "errors": [],
+        "retry_counts": {},
     }
-    assert state["idea"]
-    assert state["status"] == "queued"
 
 
-def test_initial_graph_moves_run_to_requirements_stage() -> None:
-    graph = build_graph()
-    result = graph.invoke(
-        {
-            "run_id": "run-test",
-            "idea": "Create a flower shop website",
-            "current_stage": "intake",
-            "status": "queued",
-            "constraints": [],
-            "events": [],
-        },
-        config={"configurable": {"thread_id": "run-test"}},
+def test_local_requirements_ask_targeted_questions_without_inventing_details() -> None:
+    draft = LocalRequirementsGenerator().generate(
+        idea="Create a website for a flower shop",
+        constraints=[],
+        answers={},
     )
-    assert result["current_stage"] == "requirements"
-    assert result["status"] == "waiting_for_user"
-    assert result["events"][0]["stage"] == "intake"
+    assert draft.clarification_questions
+    assert draft.functional_requirements == []
+    assert draft.missing_information
+    assert "pay on the website" in draft.clarification_questions[1].question
+
+
+def test_graph_pauses_for_clarification_then_pauses_for_approval() -> None:
+    graph = build_graph(requirements_generator=LocalRequirementsGenerator())
+    config = {"configurable": {"thread_id": "run-resume"}}
+    graph.invoke(_initial_state("run-resume"), config=config)
+    waiting = graph.get_state(config)
+    assert waiting.values["current_stage"] == "clarification"
+    assert waiting.values["status"] == "waiting_for_user"
+    assert "collect_clarification" in waiting.next
+
+    answers = {
+        "audience_and_area": "Local shoppers",
+        "purchase_flow": "Browse and order by phone",
+        "fulfillment_and_brand": "Pickup only, name is Petal House",
+    }
+    graph.invoke(Command(resume={"answers": answers}), config=config)
+    approval = graph.get_state(config)
+    assert approval.values["status"] == "waiting_for_user"
+    assert "approve_requirements" in approval.next
+    assert approval.values["requirements"]["users"] == ["Local shoppers"]
+
+    graph.invoke(Command(resume={"decision": "approved", "actor": "test-user"}), config=config)
+    completed = graph.get_state(config)
+    assert completed.values["requirements_approved"] is True
+    assert completed.values["status"] == "completed"
+    assert completed.values["approval_requests"][-1]["actor"] == "test-user"
+
+
+def test_state_supports_product_and_human_approval_contract() -> None:
+    state = _initial_state()
+    state["requirements"] = {"problem": "Build a requested product"}
+    state["requirements_approved"] = False
+    state["clarification_answers"] = {"scope": "To be decided"}
+    assert state["requirements"]["problem"]
+    assert state["requirements_approved"] is False
+
+
+def test_human_requested_revisions_stop_after_two_passes() -> None:
+    graph = build_graph(requirements_generator=LocalRequirementsGenerator())
+    config = {"configurable": {"thread_id": "run-revision-limit"}}
+    graph.invoke(_initial_state("run-revision-limit"), config=config)
+    graph.invoke(
+        Command(
+            resume={
+                "answers": {
+                    "audience_and_area": "Local shoppers",
+                    "purchase_flow": "Browse bouquets",
+                    "fulfillment_and_brand": "Pickup only",
+                }
+            }
+        ),
+        config=config,
+    )
+
+    for pass_number in range(3):
+        graph.invoke(
+            Command(resume={"decision": "changes_requested", "feedback": f"Change {pass_number}"}),
+            config=config,
+        )
+
+    result = graph.get_state(config)
+    assert result.values["status"] == "failed"
+    assert result.values["errors"][-1]["code"] == "REQUIREMENTS_REVISION_LIMIT"
