@@ -14,7 +14,7 @@
 | Deployment | Build and deploy an approved artifact, health check | Provider adapter; Vercel for static/web prototype, extensible to AWS |
 | Observability | Run/node/tool/model spans, errors, latency, usage, decisions | Structured JSON logs + OpenTelemetry-compatible trace IDs |
 
-The API does not execute generated code. A worker with a read-only base image and isolated writable workspace handles code and tests. Secrets are injected only into the specific adapter that needs them. Jira and GitHub are platform-level connections shared by every workflow run: the configured Jira project key and GitHub owner are defaults, each generated application gets its own issue hierarchy and repository, and project runs store only references to those resources. The connected GitHub owner is `shasneXD`; Jira project credentials/key are not exposed through a connector in this workspace and must be configured securely when that milestone begins. Credentials are never copied into generated projects.
+The API does not execute generated code. A worker with a read-only base image and isolated writable workspace handles code and tests. Secrets are injected only into the specific adapter that needs them. Jira and GitHub are platform-level connections shared by every workflow run: the Jira project key `SCRUM` and GitHub owner `shasneXD` are defaults, each generated application gets its own issue hierarchy and repository, and project runs store only references to those resources. Jira API credentials are supplied in the local/deployment environment; they are never copied into generated projects.
 
 ## 2. End-to-end flow
 
@@ -25,11 +25,12 @@ The API does not execute generated code. A worker with a read-only base image an
 5. The structured requirements are returned with open questions/assumptions visible. The graph pauses at a requirements approval interrupt; `POST /api/runs/{run_id}/requirements/approval` approves, requests bounded changes, or rejects the draft.
 6. After requirements approval, the design node produces validated pages/sections/components, navigation, user flows, responsive behavior, design tokens, UI states, assumptions, and open questions. A page preview is rendered in the UI.
 7. The graph pauses for a separate design approval. Approval gates Jira planning; change requests allow at most two automated revision passes.
-8. Jira service creates the epic, stories, and tasks using external issue IDs stored in state. Retry uses idempotency checks to avoid duplicates.
-9. Coding iterates over approved tasks, inspecting current files before planning and editing. Each task has its own branch/commit intent and bounded repair counter.
-10. Review/test nodes run unit/integration tests, lint, type checks, and build in the isolated worker. Failed checks route to a task repair node up to the configured limit, then escalate.
-11. GitHub service creates/updates the repository, pushes the branch, opens a PR, and reads required checks. Human approval is required before consequential pushes/merges according to configured policy.
-12. After deployment approval, the provider adapter deploys, polls status, performs a health check, then returns the URL. Failures route to diagnosis; no failed deployment is marked successful.
+8. The Jira planning node converts approved requirements and design into a validated epic/story/task hierarchy. A Jira plan interrupt shows the complete plan and requires approval before writes.
+9. The Jira REST adapter searches for run-labeled issues, then creates the epic, stories parented to that epic, and subtasks parented to stories. Run-scoped labels reconcile interrupted/failed writes. User-triggered creation retries are bounded.
+10. Coding iterates over approved tasks, inspecting current files before planning and editing. Each task has its own branch/commit intent and bounded repair counter.
+11. Review/test nodes run unit/integration tests, lint, type checks, and build in the isolated worker. Failed checks route to a task repair node up to the configured limit, then escalate.
+12. GitHub service creates/updates the repository, pushes the branch, opens a PR, and reads required checks. Human approval is required before consequential pushes/merges according to configured policy.
+13. After deployment approval, the provider adapter deploys, polls status, performs a health check, then returns the URL. Failures route to diagnosis; no failed deployment is marked successful.
 
 The UI subscribes to run events (SSE planned after the first vertical slice) and also supports polling. Every transition emits a timestamped event so refreshes and resumed runs show accurate progress.
 
@@ -42,7 +43,7 @@ The implementation starts with `backend/app/workflow/state.py`. It is intentiona
 | Identity/input | `run_id`, `idea`, `constraints`, `created_at`, `idempotency_key` |
 | Product | `clarification_questions`, `clarification_answers`, `clarification_round`, `requirements`, `requirements_approved`, `requirements_feedback`, `requirements_revision_count`, `approval_decision` |
 | Design/architecture | `design_spec`, `design_approved`, `architecture`, `architecture_approved` |
-| Planning | `jira_project_key`, `jira_epic`, `stories`, `engineering_tasks`, external issue IDs |
+| Planning | `jira_project_key`, `jira_plan`, `jira_plan_approved`, `jira_plan_feedback`, `jira_plan_revision_count`, `jira_issue_map`, `stories`, `engineering_tasks` |
 | Coding | `implementation_plan`, `workspace`, `generated_files`, `repository`, `branch`, `commits`, `pull_request` |
 | Verification | `test_results`, `lint_results`, `typecheck_results`, `build_result`, acceptance-criteria coverage |
 | Release | `deployment_approval`, `deployment`, `health_check` |
@@ -61,7 +62,10 @@ Large file contents and tool logs belong in object storage/workspace; state stor
 | `mark_requirements_approved` | Deterministic | Record approval and route to design generation |
 | `draft_design` | OpenAI Structured Outputs + Pydantic validation; deterministic fallback | Produce navigation, page/section/component specs, user flows, responsive behavior, design tokens, states/errors, assumptions, and open questions |
 | `prepare_design_approval` / `approve_design` | Deterministic + LangGraph interrupt | Present the design preview; approve, reject, or request bounded changes |
-| `complete_design` / `design_rejected` | Deterministic | Record decision or stop after rejection/revision limit |
+| `draft_jira_plan` | OpenAI Structured Outputs + Pydantic; deterministic fallback | Create an epic, bounded stories, acceptance criteria, and engineering tasks from approved requirements/design |
+| `prepare_jira_approval` / `approve_jira_plan` | Deterministic + LangGraph interrupt | Show the Jira plan; approve, reject, or request bounded revisions before external writes |
+| `create_jira_issues` | Deterministic Jira REST tool node | Reconcile run labels then create epic, stories, and subtasks sequentially; persist issue keys |
+| `design_rejected` / terminal routing | Deterministic | Record decision or stop after rejection/revision limit |
 | `architecture` | LLM-supported, deterministic validation | Tech boundaries, APIs, repo structure, testing and release strategy |
 | `jira_plan` | LLM decomposition + deterministic API calls | Epic/stories/tasks; store Jira IDs and deduplicate retries |
 | `approve_implementation` | Human interrupt | Confirm repository target and implementation scope |
@@ -79,7 +83,7 @@ Conditional edges route based on missing answers and approval decisions. Require
 ## 5. Integrations and tool policy
 
 - **LLM:** provider interface returning Pydantic-validated structured output; per-node timeouts, token ceilings, redacted prompts/logs, and usage accounting.
-- **Jira:** REST adapter for epic/story/task create/read/update; project allowlist, operation keys, retry-after handling, and external ID reconciliation.
+- **Jira:** Jira Cloud REST v3 adapter for epic/story/subtask create and search; shared project allowlist; deterministic run/item labels; bounded retry after transient transport/429/5xx errors; checkpoint-resumable reconciliation. No write occurs until the full issue plan is approved. User-facing API errors omit raw request and account data.
 - **GitHub:** GitHub REST adapter for repo/branch/commit/PR/checks; fine-grained token, repository allowlist, secret scanning, and human-gated publication.
 - **Execution:** one task at a time in a no-privilege, network-restricted worker; fixed allowlisted commands, CPU/memory/time limits, output truncation, no Docker socket mount.
 - **Deployment:** provider adapter with approval, build provenance, status polling, health check, and rollback metadata.
@@ -99,8 +103,8 @@ Conditional edges route based on missing answers and approval decisions. Require
 
 1. **Architecture + repository skeleton** — docs, typed state, FastAPI and React shells, integration interfaces, Docker Compose, smoke checks. (Complete)
 2. **Idea → requirements** — OpenAI structured-output adapter, no-key fallback, clarification loop, validated requirements, approval interrupt, resumable run APIs. (Complete)
-3. **Requirements → design** — structured design, page previews, states/responsive specs, separate approval interrupt, and bounded revisions. (Current)
-4. **Design → Jira** — real Jira API integration, dedupe, epic/story/task relationships, integration tests using mocks.
+3. **Requirements → design** — structured design, page previews, states/responsive specs, separate approval interrupt, and bounded revisions. (Complete)
+4. **Design → Jira** — structured plan, review gate, Jira Cloud REST adapter, shared `SCRUM` project, issue dedupe, epic/story/subtask hierarchy, mocked integration tests. (Current)
 5. **Jira task → generated code** — architecture plan, workspace abstraction, repository-aware task loop.
 6. **Testing + repair** — isolated runner, checks, criteria mapping, bounded repair/escalation.
 7. **GitHub** — repository/branch/commit/PR/check integration and approval gates.
