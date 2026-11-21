@@ -1,18 +1,60 @@
 from __future__ import annotations
 
+import os
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import cast
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import settings
 from app.workflow.graph import build_graph
-from app.workflow.state import WorkflowState
+from app.workflow.state import ApprovalRecord, WorkflowEvent, WorkflowState
 
-app = FastAPI(title="Idea-to-Code API", version="0.1.0")
+graph = build_graph()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global graph
+    if settings.checkpoint_backend == "sqlite":
+        db_path = Path(settings.checkpoint_sqlite_path).expanduser()
+        db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        descriptor = os.open(db_path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(descriptor)
+        os.chmod(db_path.parent, 0o700)
+        os.chmod(db_path, 0o600)
+        with SqliteSaver.from_conn_string(str(db_path)) as saver:
+            saver.setup()
+            graph = build_graph(checkpointer=saver)
+            try:
+                yield
+            finally:
+                graph = build_graph(checkpointer=MemorySaver())
+    elif settings.checkpoint_backend == "postgres":
+        with PostgresSaver.from_conn_string(settings.database_url) as saver:
+            saver.setup()
+            graph = build_graph(checkpointer=saver)
+            try:
+                yield
+            finally:
+                graph = build_graph(checkpointer=MemorySaver())
+    elif settings.checkpoint_backend == "memory":
+        graph = build_graph(checkpointer=MemorySaver())
+        yield
+    else:
+        raise RuntimeError("CHECKPOINT_BACKEND must be sqlite, postgres, or memory")
+
+
+app = FastAPI(title="Idea-to-Code API", version="0.1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.web_origin],
@@ -21,7 +63,6 @@ app.add_middleware(
     allow_headers=["Content-Type", "X-Idempotency-Key"],
 )
 
-graph = build_graph()
 dev_runs: dict[str, WorkflowState] = {}
 
 
@@ -37,6 +78,57 @@ class ClarificationAnswersRequest(BaseModel):
 class RequirementsApprovalRequest(BaseModel):
     decision: str = Field(pattern="^(approved|changes_requested|rejected)$")
     feedback: str = Field(default="", max_length=2000)
+
+
+class ImportRunRequest(BaseModel):
+    """Whitelisted subset of GET /api/runs/{run_id}, used for one-time M3 migration."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    run_id: str = Field(min_length=8, max_length=80)
+    idea: str = Field(min_length=8, max_length=4000)
+    constraints: list[str] = Field(default_factory=list, max_length=30)
+    created_at: str | None = None
+    clarification_answers: dict[str, str] = Field(default_factory=dict)
+    requirements: dict = Field(min_length=1)
+    requirements_approved: bool
+    design_spec: dict = Field(min_length=1)
+    design_approved: bool
+    approval_requests: list[dict] = Field(default_factory=list)
+    events: list[dict] = Field(default_factory=list)
+
+    def approved_state(self) -> WorkflowState:
+        approved = {item.get("approval_type") for item in self.approval_requests if item.get("decision") == "approved"}
+        if not self.requirements_approved or not self.design_approved or not {"requirements", "design"}.issubset(approved):
+            raise ValueError("Only a run with recorded requirements and design approvals can be imported.")
+        return {
+            "run_id": self.run_id,
+            "idempotency_key": self.run_id,
+            "idea": self.idea,
+            "constraints": self.constraints,
+            "created_at": self.created_at or datetime.now(UTC).isoformat(),
+            "clarification_answers": self.clarification_answers,
+            "requirements": self.requirements,
+            "requirements_approved": True,
+            "approval_decision": "approved",
+            "design_spec": self.design_spec,
+            "design_approved": True,
+            "design_approval_decision": "approved",
+            "current_stage": "design",
+            "status": "running",
+            "approval_requests": cast(list[ApprovalRecord], self.approval_requests),
+            "events": cast(list[WorkflowEvent], [
+                *self.events,
+                {
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "stage": "planning",
+                    "message": "Imported an approved requirements/design run for resumable Jira planning.",
+                    "kind": "info",
+                },
+            ]),
+            "errors": [],
+            "retry_counts": {},
+        }
 
 
 def _thread_config(run_id: str) -> dict[str, dict[str, str]]:
@@ -144,6 +236,27 @@ def create_run(request: CreateRunRequest) -> dict:
             return _run_response(run_id)
         raise HTTPException(status_code=500, detail="Unable to initialize workflow run") from exc
     return _run_response(run_id)
+
+
+@app.post("/api/runs/import", status_code=201)
+def import_approved_run(request: ImportRunRequest) -> dict:
+    config = _thread_config(request.run_id)
+    if graph.get_state(config).values:
+        raise HTTPException(status_code=409, detail="A run with this ID already exists")
+    try:
+        imported = request.approved_state()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    graph.update_state(config, imported, as_node="approve_design")
+    try:
+        graph.invoke(None, config=config)
+    except Exception:  # noqa: BLE001 - the checkpoint remains available for a safe retry
+        _record_workflow_failure(
+            request.run_id,
+            "JIRA_PLAN_GENERATION_FAILED",
+            "The approved run was imported, but Jira planning could not start. Retry after checking server logs.",
+        )
+    return _run_response(request.run_id)
 
 
 @app.get("/api/runs/{run_id}")
