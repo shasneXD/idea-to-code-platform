@@ -21,6 +21,13 @@ services:
       DATABASE_URL: postgresql://idea:idea@db:5432/idea_to_code
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}
+      JIRA_BASE_URL: ${JIRA_BASE_URL:-https://snehaworkmail1998.atlassian.net}
+      JIRA_EMAIL: ${JIRA_EMAIL:-}
+      JIRA_API_TOKEN: ${JIRA_API_TOKEN:-}
+      JIRA_PROJECT_KEY: ${JIRA_PROJECT_KEY:-SCRUM}
+      JIRA_ISSUE_TYPE_EPIC: ${JIRA_ISSUE_TYPE_EPIC:-Epic}
+      JIRA_ISSUE_TYPE_STORY: ${JIRA_ISSUE_TYPE_STORY:-Story}
+      JIRA_ISSUE_TYPE_TASK: ${JIRA_ISSUE_TYPE_TASK:-Subtask}
     ports:
       - "8000:8000"
     depends_on:
