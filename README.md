@@ -1,10 +1,10 @@
 # Idea-to-Code
 
-A stateful software-engineering workflow that takes an idea through requirements, design, Jira planning, repository-aware implementation, verification, and deployment. The system is built incrementally; this first milestone establishes the architecture, contracts, API/frontend shells, and reproducible local configuration.
+A stateful software-engineering workflow that takes an idea through requirements, design, Jira planning, repository-aware implementation, verification, and deployment. The first two milestones establish the architecture and a resumable, human-reviewed requirements workflow.
 
 ## Current milestone
 
-**Milestone 1: Architecture + repository skeleton.** The API exposes health and run-intake endpoints. Intake initializes a typed LangGraph state and checkpoints it in an in-memory development saver. Requirements/design generation, external integrations, code execution, and deployment are deliberately staged for later milestones.
+**Milestone 2: Idea → requirements.** The React UI collects an idea, asks targeted follow-up questions, renders a structured requirements draft, and gates completion on human approval. LangGraph checkpoints and resumes clarification and approval interrupts. With `OPENAI_API_KEY` configured, a focused Requirements node uses OpenAI Structured Outputs with Pydantic validation. Without a key, a no-secret fallback asks clarification questions and records only user-provided details; it does not invent business requirements. Jira/design/coding/deployment remain later milestones.
 
 ## Architecture and data flow
 
@@ -24,7 +24,7 @@ flowchart TD
   B --> O[Application URL]
 ```
 
-The API creates a run and owns user-facing run operations. LangGraph owns the durable workflow state, node transitions, bounded retry/repair paths, and approval interrupts. Nodes call typed services: LLM, Jira, GitHub, isolated execution, and deployment. Deterministic API operations remain ordinary Python services; model calls are constrained to structured product/design/technical planning outputs. Generated code runs in an isolated workspace/container, never inside the API process. A PostgreSQL-backed LangGraph checkpointer and run/event tables provide resume and audit history. Jira/GitHub/deployment actions are idempotent through stored external IDs and operation keys.
+The API creates a run and exposes clarification, approval, and state retrieval. LangGraph owns typed run state, conditional routing, bounded retries/revisions, checkpointing, and human interrupts. The Requirements node uses OpenAI Structured Outputs when configured, then validates the response with Pydantic before storing it. The API and fallback path are deterministic; neither fabricates unanswered product details. Local development uses an in-memory checkpointer; production wiring will use PostgreSQL for durable resume. Jira/GitHub/deployment nodes are later milestones.
 
 See [docs/architecture.md](docs/architecture.md) for the complete system design, state schema, node map, security boundaries, and integration plan.
 
@@ -46,11 +46,11 @@ docker-compose.yml       API, frontend, and PostgreSQL for local development
 - Docker Engine + Docker Compose plugin (for the full local stack)
 - Git
 
-The backend dependency set is in `backend/pyproject.toml`; the browser app dependencies are in `frontend/package.json`. No external credentials are required for Milestone 1.
+The backend dependency set is in `backend/pyproject.toml`; the browser app dependencies are in `frontend/package.json`. OpenAI API credentials are optional for local operation; without them, the fallback clarification flow remains usable.
 
 ## Run locally
 
-Copy `.env.example` to `.env` and adjust values only when needed. Never commit `.env`.
+Copy `.env.example` to `.env`. Add an OpenAI API key to `OPENAI_API_KEY` to enable model-generated requirements. A ChatGPT subscription or login password is not an API key. Never commit `.env`.
 
 ```bash
 docker compose up --build
@@ -69,6 +69,6 @@ cd backend && python -m pytest
 cd frontend && npm run build
 ```
 
-External APIs are disabled until their milestones and credentials are configured. Human approval is required before pushing changes, opening a PR, or deploying.
+The requirements API is configured through `OPENAI_API_KEY`; Jira, GitHub, execution, and deployment APIs are staged for later milestones. Human approval is required before the workflow advances past requirements.
 
 Jira and GitHub will be configured once for the platform and reused by all generated projects. The connected GitHub owner is `shasneXD`; each project receives its own repository under that owner. Each project also receives its own Jira epic/story/task set in the single configured Jira project. No per-project credential entry is planned.
