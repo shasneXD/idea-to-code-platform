@@ -4,7 +4,7 @@ A stateful software-engineering workflow that takes an idea through requirements
 
 ## Current milestone
 
-**Milestone 4: Design → Jira + durable run recovery.** An approved design and requirements draft produce a Pydantic-validated Jira plan with an epic, user stories, acceptance criteria, and engineering subtasks. The UI lets you review or revise the plan before any Jira write. After approval, the Jira Cloud REST adapter creates and links issues in the shared `SCRUM` project. Deterministic labels allow a resumed/retried run to reconcile issues and avoid duplicates. Runs persist in local SQLite by default and in PostgreSQL with Docker Compose; the UI restores the last active run after a browser refresh. With `OPENAI_API_KEY`, planning uses OpenAI Structured Outputs; otherwise, a deterministic planner creates an explicit draft.
+**Milestone 5: Jira task → generated code.** After Jira issues are created, a Technical Architect node prepares an architecture and maps each Jira task to a sequenced implementation step. The UI pauses for human architecture approval before code generation. A coding node then handles one Jira task at a time, chunks the current workspace, indexes it in a per-run local Qdrant vector store, retrieves semantically relevant code using the local FastEmbed `BAAI/bge-small-en-v1.5` model, and includes the retrieved source context in an OpenAI Structured Output coding request. It validates safe relative paths, secret-like content, file sizes, and that existing files were retrieved before modification. The workspace, vector index, and task progress persist between tasks. Code generation requires OpenAI API billing and `OPENAI_API_KEY`; local embeddings and vector search do not require API credits. The architecture has a deterministic fallback. Coding can resume at the failed task with a bounded retry. Tests and deployment are subsequent milestones and are not claimed as completed here.
 
 ## Architecture and data flow
 
@@ -61,6 +61,8 @@ docker compose up --build
 - Health: http://localhost:8000/health
 
 Without Docker, start the API from `backend/` with Python 3. On macOS use `python3 -m venv .venv`, then `./.venv/bin/python -m pip install -e '.[dev]'` and `./.venv/bin/uvicorn app.main:app --reload`. This avoids relying on shell activation or a `python` alias. Start the UI in a second terminal with `cd frontend && npm install && npm run dev`.
+
+Generated files are placed in `CODING_WORKSPACE_ROOT/<run-id>` (default `.idea-to-code/workspaces/<run-id>`); the local Qdrant vector index is stored under `CODING_VECTOR_ROOT/<run-id>` (default `.idea-to-code/vectors/<run-id>`). Keep these folders if you need to resume a run or inspect generated code. The coding agent never receives `.env` files from the workspace and accepts only safe, relative text-file paths. The first coding task downloads the small local embedding model; this requires internet access once. Approving the architecture may incur OpenAI API charges because each Jira task is a separate model call.
 
 ## Verify
 

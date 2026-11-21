@@ -76,11 +76,17 @@ class WorkflowState(TypedDict, total=False):
     jira_issue_map: dict[str, Any]
     architecture: dict[str, Any]
     architecture_approved: bool
+    architecture_feedback: str
+    architecture_revision_count: int
     jira_project_key: str
     jira_epic: dict[str, Any]
     stories: list[dict[str, Any]]
     engineering_tasks: list[dict[str, Any]]
     implementation_plan: list[dict[str, Any]]
+    coding_tasks: list[dict[str, Any]]
+    coding_task_index: int
+    coding_workspace_path: str
+    coding_results: list[dict[str, Any]]
     workspace: dict[str, Any]
     generated_files: list[dict[str, Any]]
     repository: dict[str, Any]

@@ -10,6 +10,10 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy, interrupt
 
 from app.config import settings
+from app.services.architecture_generator import ArchitectureGenerator, get_architecture_generator
+from app.services.code_retrieval import CodeRetriever
+from app.services.coding_agent import CodingAgent, get_coding_agent
+from app.services.coding_workspace import CodingWorkspace
 from app.services.design_generator import DesignGenerator, get_design_generator
 from app.services.jira_client import JiraRestClient
 from app.services.jira_plan_generator import JiraPlanGenerator, get_jira_plan_generator
@@ -40,12 +44,20 @@ def build_graph(
     design_generator: DesignGenerator | None = None,
     jira_plan_generator: JiraPlanGenerator | None = None,
     jira_client_factory: Any | None = None,
+    architecture_generator: ArchitectureGenerator | None = None,
+    coding_agent: CodingAgent | None = None,
+    coding_workspace_factory: Any | None = None,
+    code_retriever: CodeRetriever | None = None,
 ):
-    """Build a resumable requirements, design, and Jira planning workflow."""
+    """Build a resumable requirements-to-task-code workflow."""
     requirements_agent = requirements_generator or get_requirements_generator()
     design_agent = design_generator or get_design_generator()
     jira_planner = jira_plan_generator or get_jira_plan_generator()
     jira_client_builder = jira_client_factory or JiraRestClient
+    architect = architecture_generator or get_architecture_generator()
+    code_agent = coding_agent or get_coding_agent()
+    workspace_builder = coding_workspace_factory or CodingWorkspace
+    retriever = code_retriever or CodeRetriever()
     graph = StateGraph(WorkflowState)
 
     def initialize_run(state: WorkflowState) -> dict[str, Any]:
@@ -346,11 +358,206 @@ def build_graph(
         return {
             "jira_issue_map": created,
             "current_stage": "planning",
-            "status": "completed",
+            "status": "running",
             "events": [
                 _event("planning", f"Created Jira epic, {len(created['stories'])} stories, and linked tasks.")
             ],
         }
+
+    def draft_architecture(state: WorkflowState) -> dict[str, Any]:
+        architecture = architect.generate(
+            idea=state["idea"],
+            requirements=state.get("requirements", {}),
+            design=state.get("design_spec", {}),
+            jira_plan=state.get("jira_plan", {}),
+            jira_issue_map=state.get("jira_issue_map", {}),
+            feedback=state.get("architecture_feedback", ""),
+        )
+        expected_task_keys = [
+            issue.get("key", f"TASK-{story_index + 1}-{task_index + 1}")
+            for story_index, story in enumerate(state.get("jira_plan", {}).get("stories", []))
+            for task_index, _task in enumerate(story.get("tasks", []))
+            for issue in [
+                (
+                    state.get("jira_issue_map", {}).get("stories", [])[story_index].get("tasks", [])[task_index]
+                    if story_index < len(state.get("jira_issue_map", {}).get("stories", []))
+                    and task_index < len(state.get("jira_issue_map", {}).get("stories", [])[story_index].get("tasks", []))
+                    else {}
+                )
+            ]
+        ]
+        planned_task_keys = [item.jira_task_key for item in architecture.implementation_plan]
+        if planned_task_keys != expected_task_keys:
+            raise ValueError("Architecture implementation plan must include each Jira task exactly once and in order.")
+        return {
+            "architecture": architecture.model_dump(mode="json"),
+            "implementation_plan": [item.model_dump(mode="json") for item in architecture.implementation_plan],
+            "current_stage": "architecture",
+            "status": "running",
+            "events": [_event("architecture", "Prepared the technical architecture and task-by-task implementation order.")],
+        }
+
+    def prepare_architecture_approval(state: WorkflowState) -> dict[str, Any]:
+        return {
+            "current_stage": "architecture",
+            "status": "waiting_for_user",
+            "approval_requests": [
+                *state.get("approval_requests", []),
+                {
+                    "approval_type": "architecture",
+                    "decision": "pending",
+                    "requested_at": _utc_now(),
+                    "artifact_hash": _artifact_hash(state.get("architecture", {})),
+                },
+            ],
+            "events": [_event("architecture", "Technical architecture is ready for approval before code generation.", "approval")],
+        }
+
+    def approve_architecture(state: WorkflowState) -> dict[str, Any]:
+        decision = interrupt(
+            {
+                "kind": "architecture_approval",
+                "architecture": state.get("architecture", {}),
+                "choices": ["approved", "changes_requested", "rejected"],
+            }
+        )
+        approvals = list(state.get("approval_requests", []))
+        if approvals:
+            approvals[-1] = {
+                **approvals[-1],
+                "decision": decision["decision"],
+                "decided_at": _utc_now(),
+                "actor": decision.get("actor", "user"),
+            }
+        result: dict[str, Any] = {
+            "approval_requests": approvals,
+            "architecture_approved": decision["decision"] == "approved",
+            "architecture_feedback": decision.get("feedback", ""),
+            "status": "running",
+        }
+        if decision["decision"] == "changes_requested":
+            result["architecture_revision_count"] = state.get("architecture_revision_count", 0) + 1
+        result["events"] = [_event("architecture", f"Architecture {decision['decision']} by reviewer.", "approval")]
+        return result
+
+    def route_after_architecture_approval(state: WorkflowState) -> Literal["coding", "revise", "reject"]:
+        if state.get("architecture_approved"):
+            return "coding"
+        if state.get("architecture_revision_count", 0) <= 2 and state.get("architecture_feedback"):
+            return "revise"
+        return "reject"
+
+    def prepare_coding(state: WorkflowState) -> dict[str, Any]:
+        plan = JiraPlan.model_validate(state["jira_plan"])
+        issue_stories = state.get("jira_issue_map", {}).get("stories", [])
+        tasks: list[dict[str, Any]] = []
+        for story_index, story in enumerate(plan.stories):
+            issue_story = issue_stories[story_index] if story_index < len(issue_stories) else {}
+            issue_tasks = issue_story.get("tasks", [])
+            for task_index, task in enumerate(story.tasks):
+                task_issue = issue_tasks[task_index] if task_index < len(issue_tasks) else {}
+                tasks.append(
+                    {
+                        "jira_task_key": task_issue.get("key", f"TASK-{story_index + 1}-{task_index + 1}"),
+                        "story_summary": story.summary,
+                        "summary": task.summary,
+                        "description": task.description,
+                        "acceptance_criteria": task.acceptance_criteria,
+                        "status": "queued",
+                    }
+                )
+        if not tasks:
+            raise ValueError("The approved Jira plan contains no engineering tasks.")
+        if len(tasks) > 30:
+            raise ValueError("The approved plan contains more than 30 coding tasks; split the work into smaller milestones.")
+        workspace = workspace_builder(state["run_id"])
+        relative_workspace = str(workspace.path.relative_to(workspace.root.parent))
+        return {
+            "coding_tasks": tasks,
+            "coding_task_index": 0,
+            "coding_workspace_path": relative_workspace,
+            "coding_results": [],
+            "generated_files": [],
+            "current_stage": "coding",
+            "status": "running",
+            "events": [_event("coding", f"Prepared {len(tasks)} Jira tasks for sequential implementation in an isolated run workspace.")],
+        }
+
+    def code_next_task(state: WorkflowState) -> dict[str, Any]:
+        tasks = state.get("coding_tasks", [])
+        index = state.get("coding_task_index", 0)
+        if index >= len(tasks):
+            return {"status": "running"}
+        workspace = workspace_builder(state["run_id"])
+        task = tasks[index]
+        current_files = workspace.inspect()
+        retrieved = retriever.retrieve(
+            run_id=state["run_id"],
+            task=task,
+            architecture=state.get("architecture", {}),
+            files=current_files,
+        )
+        change, model_metadata = code_agent.implement_task(
+            task=task,
+            architecture=state.get("architecture", {}),
+            current_files=retrieved["context_files"],
+        )
+        editable_paths = {
+            item["path"] for item in retrieved["context_files"] if item.get("editable")
+        }
+        written = workspace.write_files(
+            [item.model_dump(mode="json") for item in change.files],
+            allowed_existing_paths=editable_paths,
+        )
+        updated_tasks = list(tasks)
+        updated_tasks[index] = {**task, "status": "implemented", "implementation_summary": change.summary}
+        return {
+            "coding_tasks": updated_tasks,
+            "coding_task_index": index + 1,
+            "coding_results": [
+                *state.get("coding_results", []),
+                {
+                    "jira_task_key": task["jira_task_key"],
+                    "summary": change.summary,
+                    "files": written,
+                    "model": model_metadata,
+                    "retrieved_sources": retrieved["sources"],
+                    "indexed_chunks": retrieved["indexed_chunks"],
+                    "retrieval": retrieved["retrieval"],
+                },
+            ],
+            "generated_files": [*state.get("generated_files", []), *written],
+            "current_stage": "coding",
+            "status": "running",
+            "events": [
+                _event("coding", f"Implemented Jira task {task['jira_task_key']} ({index + 1}/{len(tasks)}): {task['summary']}.")
+            ],
+        }
+
+    def route_coding_loop(state: WorkflowState) -> Literal["code", "finish"]:
+        if state.get("coding_task_index", 0) < len(state.get("coding_tasks", [])):
+            return "code"
+        return "finish"
+
+    def finish_coding(state: WorkflowState) -> dict[str, Any]:
+        return {
+            "current_stage": "coding",
+            "status": "completed",
+            "events": [_event("coding", f"Implemented {len(state.get('coding_results', []))} Jira tasks. Verification is the next milestone.")],
+        }
+
+    def architecture_rejected(state: WorkflowState) -> dict[str, Any]:
+        decision = "changes_requested" if state.get("architecture_feedback") else "rejected"
+        if decision == "changes_requested":
+            return {
+                "status": "failed",
+                "errors": [
+                    *state.get("errors", []),
+                    {"code": "ARCHITECTURE_REVISION_LIMIT", "message": "Architecture needs further human changes after two revision passes.", "retryable": False, "stage": "architecture"},
+                ],
+                "events": [_event("architecture", "Architecture revision limit reached; human follow-up is required.", "error")],
+            }
+        return {"status": "rejected", "events": [_event("architecture", "Architecture was rejected; no code was generated.", "warning")]}
 
     def jira_plan_rejected(state: WorkflowState) -> dict[str, Any]:
         decision = state.get("jira_plan_decision", "rejected")
@@ -409,6 +616,13 @@ def build_graph(
     graph.add_node("prepare_jira_approval", prepare_jira_approval)
     graph.add_node("approve_jira_plan", approve_jira_plan)
     graph.add_node("create_jira_issues", create_jira_issues, retry_policy=RetryPolicy(max_attempts=2))
+    graph.add_node("draft_architecture", draft_architecture, retry_policy=RetryPolicy(max_attempts=2))
+    graph.add_node("prepare_architecture_approval", prepare_architecture_approval)
+    graph.add_node("approve_architecture", approve_architecture)
+    graph.add_node("prepare_coding", prepare_coding)
+    graph.add_node("code_next_task", code_next_task)
+    graph.add_node("finish_coding", finish_coding)
+    graph.add_node("architecture_rejected", architecture_rejected)
     graph.add_node("jira_plan_rejected", jira_plan_rejected)
     graph.add_node("design_rejected", design_rejected)
 
@@ -442,7 +656,18 @@ def build_graph(
         route_after_jira_approval,
         {"create": "create_jira_issues", "revise": "draft_jira_plan", "reject": "jira_plan_rejected"},
     )
-    graph.add_edge("create_jira_issues", END)
+    graph.add_edge("create_jira_issues", "draft_architecture")
+    graph.add_edge("draft_architecture", "prepare_architecture_approval")
+    graph.add_edge("prepare_architecture_approval", "approve_architecture")
+    graph.add_conditional_edges(
+        "approve_architecture",
+        route_after_architecture_approval,
+        {"coding": "prepare_coding", "revise": "draft_architecture", "reject": "architecture_rejected"},
+    )
+    graph.add_edge("prepare_coding", "code_next_task")
+    graph.add_conditional_edges("code_next_task", route_coding_loop, {"code": "code_next_task", "finish": "finish_coding"})
+    graph.add_edge("finish_coding", END)
+    graph.add_edge("architecture_rejected", END)
     graph.add_edge("jira_plan_rejected", END)
     graph.add_edge("requirements_rejected", END)
     graph.add_edge("design_rejected", END)

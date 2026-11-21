@@ -36,8 +36,19 @@ type JiraStory = { summary: string; description: string; acceptance_criteria: st
 type JiraPlan = { epic_summary: string; epic_description: string; stories: JiraStory[]; planning_notes: string[] }
 type JiraIssue = { key: string; summary: string; tasks?: JiraIssue[] }
 type JiraIssueMap = { project_key: string; jira_base_url: string; epic: JiraIssue; stories: JiraIssue[]; issue_count: number }
+type Architecture = {
+  summary: string
+  frontend: string
+  backend: string
+  data_storage: string
+  testing_strategy: string[]
+  repository_structure: { path: string; purpose: string }[]
+  decisions: { title: string; rationale: string }[]
+  implementation_plan: { jira_task_key: string; summary: string; dependencies: string[]; acceptance_criteria: string[] }[]
+}
+type CodingTask = { jira_task_key: string; summary: string; status: string; implementation_summary?: string }
 type PendingAction = {
-  kind: 'clarification' | 'requirements_approval' | 'design_approval' | 'jira_plan_approval'
+  kind: 'clarification' | 'requirements_approval' | 'design_approval' | 'jira_plan_approval' | 'architecture_approval'
   questions?: Clarification[]
 }
 type Run = {
@@ -51,6 +62,20 @@ type Run = {
   jira_plan?: JiraPlan
   jira_plan_approved?: boolean
   jira_issue_map?: JiraIssueMap
+  architecture?: Architecture
+  architecture_approved?: boolean
+  architecture_feedback?: string
+  coding_tasks?: CodingTask[]
+  coding_task_index?: number
+  coding_workspace_path?: string
+  coding_results?: {
+    jira_task_key: string
+    summary: string
+    files: { path: string; purpose: string }[]
+    retrieved_sources?: { path: string; score: number; start_line: number; end_line: number }[]
+    indexed_chunks?: number
+    retrieval?: string
+  }[]
   clarification_questions: Clarification[]
   pending_action: PendingAction | null
   integrations?: { jira_configured: boolean; jira_project_key?: string }
@@ -206,6 +231,37 @@ export default function App() {
     }
   }
 
+  async function decideArchitecture(decision: 'approved' | 'changes_requested' | 'rejected') {
+    if (!run) return
+    setBusy(true)
+    setError('')
+    try {
+      const updated = await request<Run>(`/api/runs/${run.run_id}/architecture/approval`, {
+        method: 'POST',
+        body: JSON.stringify({ decision, feedback }),
+      })
+      setRun(updated)
+      setFeedback('')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not update the architecture')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function retryCoding() {
+    if (!run) return
+    setBusy(true)
+    setError('')
+    try {
+      setRun(await request<Run>(`/api/runs/${run.run_id}/coding/retry`, { method: 'POST' }))
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not retry the coding task')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function importBackup(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
     if (!file) return
@@ -231,6 +287,7 @@ export default function App() {
   const needsApproval = run?.pending_action?.kind === 'requirements_approval'
   const needsDesignApproval = run?.pending_action?.kind === 'design_approval'
   const needsJiraApproval = run?.pending_action?.kind === 'jira_plan_approval'
+  const needsArchitectureApproval = run?.pending_action?.kind === 'architecture_approval'
   const stageIndex: Record<string, number> = { requirements: 0, clarification: 0, design: 1, planning: 2, architecture: 2, coding: 3, verification: 4, github: 4, deployment: 5, complete: 5 }
   const activeStage = run ? (stageIndex[run.current_stage] ?? 0) : 0
 
@@ -336,6 +393,32 @@ export default function App() {
           </article>)}
         </section>}
 
+        {run.architecture && <section className="review-panel">
+          <div className="eyebrow">TECHNICAL ARCHITECTURE</div>
+          <h3>Build approach</h3>
+          <p>{run.architecture.summary}</p>
+          <div className="responsive-grid"><div><strong>Frontend</strong><p>{run.architecture.frontend}</p></div><div><strong>Backend</strong><p>{run.architecture.backend}</p></div><div><strong>Data</strong><p>{run.architecture.data_storage}</p></div></div>
+          <RequirementList title="Testing strategy" values={run.architecture.testing_strategy} />
+          <RequirementList title="Repository structure" values={run.architecture.repository_structure.map(item => `${item.path} — ${item.purpose}`)} />
+          <RequirementList title="Architecture decisions" values={run.architecture.decisions.map(item => `${item.title}: ${item.rationale}`)} />
+          <div className="requirement-list"><strong>Jira tasks queued for individual implementation</strong><ol>{run.architecture.implementation_plan.map(task => <li key={task.jira_task_key}><code>{task.jira_task_key}</code> {task.summary}</li>)}</ol></div>
+          {needsArchitectureApproval && <>
+            <p>Review and approve this architecture before any code-generation API calls. Code generation requires OpenAI API billing and an API key.</p>
+            <label className="question"><strong>Request architecture changes</strong><small>Explain the changes before requesting a revision.</small><textarea value={feedback} onChange={event => setFeedback(event.target.value)} placeholder="Optional unless requesting changes" /></label>
+            <div className="approval-actions"><button className="action-button" disabled={busy} onClick={() => decideArchitecture('approved')}>Approve architecture and start coding</button><button className="secondary-button" disabled={busy || !feedback.trim()} onClick={() => decideArchitecture('changes_requested')}>Request changes</button><button className="text-button" disabled={busy} onClick={() => decideArchitecture('rejected')}>Reject architecture</button></div>
+          </>}
+        </section>}
+
+        {run.coding_tasks && <section className="review-panel">
+          <div className="eyebrow">TASK-BY-TASK IMPLEMENTATION</div>
+          <h3>{run.coding_task_index ?? 0} of {run.coding_tasks.length} Jira tasks implemented</h3>
+          {run.coding_workspace_path && <p>Isolated workspace: <code>{run.coding_workspace_path}</code></p>}
+          <ol>{run.coding_tasks.map(task => <li key={task.jira_task_key}><code>{task.jira_task_key}</code> {task.summary} — {task.status.replaceAll('_', ' ')}{task.implementation_summary ? `: ${task.implementation_summary}` : ''}</li>)}</ol>
+          {run.coding_results?.map(result => <div className="requirement-list" key={result.jira_task_key}><strong>{result.jira_task_key}: {result.summary}</strong><p>{result.retrieval ?? 'RAG'} retrieved context from {result.retrieved_sources?.length ?? 0} file(s), indexing {result.indexed_chunks ?? 0} code chunk(s).</p>{result.retrieved_sources?.map(source => <p key={`${result.jira_task_key}-${source.path}`}><code>{source.path}:{source.start_line}-{source.end_line}</code> · relevance {source.score.toFixed(2)}</p>)}<ul>{result.files.map(file => <li key={file.path}><code>{file.path}</code> — {file.purpose}</li>)}</ul></div>)}
+          {run.status === 'failed' && run.next_nodes?.includes('code_next_task') && <button className="secondary-button retry-button" disabled={busy} onClick={retryCoding}>{busy ? 'Retrying…' : 'Retry current coding task'}</button>}
+        </section>}
+
+        {run.status === 'completed' && run.current_stage === 'coding' && <p className="completion-note">Coding milestone complete. Run tests and acceptance-criteria review in the next milestone.</p>}
         {run.status === 'completed' && !run.jira_issue_map && <p className="completion-note">Design approved. This run is ready for Jira planning.</p>}
         {run.status === 'failed' && run.next_nodes?.includes('create_jira_issues') && <button className="secondary-button retry-button" disabled={busy || !run.integrations?.jira_configured} onClick={retryJira}>{busy ? 'Retrying…' : 'Retry Jira creation'}</button>}
         {run.status === 'failed' && <p className="error" role="alert">{run.errors?.[run.errors.length - 1]?.message ?? 'The workflow failed. Review its error details before continuing.'}</p>}

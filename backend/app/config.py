@@ -6,6 +6,9 @@ class Settings(BaseSettings):
     app_env: str = "development"
     checkpoint_backend: str = "sqlite"
     checkpoint_sqlite_path: str = ".idea-to-code/checkpoints.sqlite"
+    coding_workspace_root: str = ".idea-to-code/workspaces"
+    coding_vector_root: str = ".idea-to-code/vectors"
+    coding_embedding_model: str = "BAAI/bge-small-en-v1.5"
     web_origin: str = "http://localhost:5173"
     database_url: str = "postgresql://idea:idea@localhost:5432/idea_to_code"
     openai_api_key: str | None = None

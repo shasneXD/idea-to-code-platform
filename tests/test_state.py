@@ -83,10 +83,15 @@ def test_graph_pauses_for_clarification_then_pauses_for_approval() -> None:
     assert jira_review.values["jira_plan"]["stories"]
 
     graph.invoke(Command(resume={"decision": "approved", "actor": "test-user"}), config=config)
-    completed = graph.get_state(config)
-    assert completed.values["status"] == "completed"
-    assert completed.values["jira_issue_map"]["epic"]["key"] == "TEST-1"
-    assert completed.values["approval_requests"][-1]["actor"] == "test-user"
+    architecture_review = graph.get_state(config)
+    assert architecture_review.values["status"] == "waiting_for_user"
+    assert architecture_review.values["current_stage"] == "architecture"
+    assert "approve_architecture" in architecture_review.next
+    assert architecture_review.values["jira_issue_map"]["epic"]["key"] == "TEST-1"
+    jira_approval = next(
+        item for item in architecture_review.values["approval_requests"] if item["approval_type"] == "jira_plan"
+    )
+    assert jira_approval["actor"] == "test-user"
 
 
 def test_state_supports_product_and_human_approval_contract() -> None:

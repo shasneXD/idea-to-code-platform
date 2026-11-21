@@ -1,5 +1,8 @@
 .git
 .env
+.env.*
+!.env.example
+.idea-to-code
 .venv
 venv
 node_modules

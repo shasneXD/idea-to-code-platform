@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -21,7 +20,6 @@ from app.workflow.graph import build_graph
 from app.workflow.state import ApprovalRecord, WorkflowEvent, WorkflowState
 
 graph = build_graph()
-logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -166,6 +164,12 @@ def _run_response(run_id: str) -> dict:
             "jira_plan": snapshot.values.get("jira_plan", {}),
             "choices": ["approved", "changes_requested", "rejected"],
         }
+    elif "approve_architecture" in snapshot.next:
+        pending_action = {
+            "kind": "architecture_approval",
+            "architecture": snapshot.values.get("architecture", {}),
+            "choices": ["approved", "changes_requested", "rejected"],
+        }
     return {
         **snapshot.values,
         "next_nodes": list(snapshot.next),
@@ -253,54 +257,12 @@ def import_approved_run(request: ImportRunRequest) -> dict:
     try:
         graph.invoke(None, config=config)
     except Exception:  # noqa: BLE001 - the checkpoint remains available for a safe retry
-        logger.exception("jira_plan_generation_failed", extra={"run_id": request.run_id})
         _record_workflow_failure(
             request.run_id,
             "JIRA_PLAN_GENERATION_FAILED",
             "The approved run was imported, but Jira planning could not start. Retry after checking server logs.",
         )
     return _run_response(request.run_id)
-
-
-@app.post("/api/runs/{run_id}/jira/plan/retry")
-def retry_jira_plan_generation(run_id: str) -> dict:
-    config = _thread_config(run_id)
-    snapshot = graph.get_state(config)
-    if not snapshot.values:
-        raise HTTPException(status_code=404, detail="Run not found")
-    if not any(error.get("code") == "JIRA_PLAN_GENERATION_FAILED" for error in snapshot.values.get("errors", [])):
-        raise HTTPException(status_code=409, detail="This run has no failed Jira planning step to retry")
-    if not snapshot.values.get("requirements_approved") or not snapshot.values.get("design_approved"):
-        raise HTTPException(status_code=409, detail="The requirements and design must both be approved before Jira planning")
-    retries = snapshot.values.get("retry_counts", {}).get("jira_plan_generation", 0)
-    if settings.openai_api_key:
-        if retries >= 2:
-            raise HTTPException(status_code=409, detail="Jira planning retry limit reached; human investigation is required")
-        retry_counts = {**snapshot.values.get("retry_counts", {}), "jira_plan_generation": retries + 1}
-    else:
-        local_recoveries = snapshot.values.get("retry_counts", {}).get("jira_plan_local_recovery", 0)
-        if local_recoveries >= 1:
-            raise HTTPException(status_code=409, detail="The one local Jira planning recovery was already used")
-        retry_counts = {**snapshot.values.get("retry_counts", {}), "jira_plan_local_recovery": local_recoveries + 1}
-    remaining_errors = [
-        error for error in snapshot.values.get("errors", [])
-        if error.get("code") != "JIRA_PLAN_GENERATION_FAILED"
-    ]
-    graph.update_state(
-        config,
-        {"status": "running", "errors": remaining_errors, "retry_counts": retry_counts},
-        as_node="approve_design",
-    )
-    try:
-        graph.invoke(None, config=config)
-    except Exception:  # noqa: BLE001 - preserve checkpoint and avoid exposing provider details
-        logger.exception("jira_plan_generation_retry_failed", extra={"run_id": run_id, "attempt": retries + 1})
-        _record_workflow_failure(
-            run_id,
-            "JIRA_PLAN_GENERATION_FAILED",
-            "Jira plan generation failed again. Inspect the server traceback; automated retries are bounded.",
-        )
-    return _run_response(run_id)
 
 
 @app.get("/api/runs/{run_id}")
@@ -468,6 +430,77 @@ def retry_jira_creation(run_id: str) -> dict:
             run_id,
             "JIRA_ISSUE_CREATION_FAILED",
             "Jira issue creation failed again. Inspect server logs; duplicate prevention is active for this run.",
+        )
+        return _run_response(run_id)
+    return _run_response(run_id)
+
+
+@app.post("/api/runs/{run_id}/architecture/approval")
+def approve_architecture(run_id: str, request: RequirementsApprovalRequest) -> dict:
+    config = _thread_config(run_id)
+    snapshot = graph.get_state(config)
+    if not snapshot.values:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if "approve_architecture" not in snapshot.next:
+        raise HTTPException(status_code=409, detail="This run is not waiting for architecture approval")
+    if request.decision == "changes_requested" and not request.feedback.strip():
+        raise HTTPException(status_code=422, detail="Explain the requested architecture changes")
+    try:
+        graph.invoke(
+            Command(
+                resume={
+                    "decision": request.decision,
+                    "feedback": request.feedback.strip(),
+                    "actor": "user",
+                }
+            ),
+            config=config,
+        )
+    except Exception:  # noqa: BLE001 - keep implementation details in server logs
+        _record_workflow_failure(
+            run_id,
+            "CODING_TASK_FAILED",
+            "The implementation could not proceed. Review the backend logs, configure an OpenAI API key with API credits, then retry.",
+        )
+        return _run_response(run_id)
+    return _run_response(run_id)
+
+
+@app.post("/api/runs/{run_id}/coding/retry")
+def retry_coding_task(run_id: str) -> dict:
+    config = _thread_config(run_id)
+    snapshot = graph.get_state(config)
+    if not snapshot.values:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if "code_next_task" not in snapshot.next:
+        raise HTTPException(status_code=409, detail="This run has no pending coding task to retry")
+    retries = snapshot.values.get("retry_counts", {}).get("coding", 0)
+    if retries >= 2:
+        raise HTTPException(status_code=409, detail="Coding retry limit reached; human investigation is required")
+    errors = [error for error in snapshot.values.get("errors", []) if error.get("code") != "CODING_TASK_FAILED"]
+    graph.update_state(
+        config,
+        {
+            "retry_counts": {**snapshot.values.get("retry_counts", {}), "coding": retries + 1},
+            "status": "running",
+            "errors": errors,
+            "events": [
+                {
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "stage": "coding",
+                    "message": f"Resuming the pending Jira task (retry {retries + 1}/2).",
+                    "kind": "info",
+                }
+            ],
+        },
+    )
+    try:
+        graph.invoke(None, config=config)
+    except Exception:  # noqa: BLE001 - checkpoint remains resumable at the current task
+        _record_workflow_failure(
+            run_id,
+            "CODING_TASK_FAILED",
+            "Code generation failed again. Inspect backend logs; the task workspace and previous task results are preserved.",
         )
         return _run_response(run_id)
     return _run_response(run_id)

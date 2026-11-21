@@ -27,7 +27,7 @@ The API does not execute generated code. A worker with a read-only base image an
 7. The graph pauses for a separate design approval. Approval gates Jira planning; change requests allow at most two automated revision passes.
 8. The Jira planning node converts approved requirements and design into a validated epic/story/task hierarchy. A Jira plan interrupt shows the complete plan and requires approval before writes.
 9. The Jira REST adapter searches for run-labeled issues, then creates the epic, stories parented to that epic, and subtasks parented to stories. Run-scoped labels reconcile interrupted/failed writes. User-triggered creation retries are bounded.
-10. Coding iterates over approved tasks, inspecting current files before planning and editing. Each task has its own branch/commit intent and bounded repair counter.
+10. The Technical Architect node maps the approved Jira engineering tasks to an ordered, typed implementation plan. A human approval interrupt gates code generation. The coding node processes a bounded queue sequentially: it scans safe text files in the current run workspace, chunks them with overlap, persists the vectors in a run-scoped embedded Qdrant store, and retrieves the most semantically relevant source chunks using the local FastEmbed `BAAI/bge-small-en-v1.5` model. Only retrieved snippets and complete files that fit the context budget are sent to the coding model. The model handles one task at a time; the filesystem adapter validates paths, secret-like content, file sizes, and existing-file provenance before atomically replacing individual files. The workspace, vector index, and task index persist between nodes; each task's summary, retrieved sources, changed paths, hashes, and model usage are recorded. Git branch/commit creation remains in Milestone 7.
 11. Review/test nodes run unit/integration tests, lint, type checks, and build in the isolated worker. Failed checks route to a task repair node up to the configured limit, then escalate.
 12. GitHub service creates/updates the repository, pushes the branch, opens a PR, and reads required checks. Human approval is required before consequential pushes/merges according to configured policy.
 13. After deployment approval, the provider adapter deploys, polls status, performs a health check, then returns the URL. Failures route to diagnosis; no failed deployment is marked successful.
@@ -44,7 +44,7 @@ The implementation starts with `backend/app/workflow/state.py`. It is intentiona
 | Product | `clarification_questions`, `clarification_answers`, `clarification_round`, `requirements`, `requirements_approved`, `requirements_feedback`, `requirements_revision_count`, `approval_decision` |
 | Design/architecture | `design_spec`, `design_approved`, `architecture`, `architecture_approved` |
 | Planning | `jira_project_key`, `jira_plan`, `jira_plan_approved`, `jira_plan_feedback`, `jira_plan_revision_count`, `jira_issue_map`, `stories`, `engineering_tasks` |
-| Coding | `implementation_plan`, `workspace`, `generated_files`, `repository`, `branch`, `commits`, `pull_request` |
+| Coding | `implementation_plan`, `coding_tasks`, `coding_task_index`, `coding_workspace_path`, `coding_results` (retrieved sources and file hashes), `workspace`, `generated_files`, `repository`, `branch`, `commits`, `pull_request` |
 | Verification | `test_results`, `lint_results`, `typecheck_results`, `build_result`, acceptance-criteria coverage |
 | Release | `deployment_approval`, `deployment`, `health_check` |
 | Runtime | `current_stage`, `status`, `events`, `errors`, `retry_counts`, `approval_requests` |
@@ -66,11 +66,12 @@ Large file contents and tool logs belong in object storage/workspace; state stor
 | `prepare_jira_approval` / `approve_jira_plan` | Deterministic + LangGraph interrupt | Show the Jira plan; approve, reject, or request bounded revisions before external writes |
 | `create_jira_issues` | Deterministic Jira REST tool node | Reconcile run labels then create epic, stories, and subtasks sequentially; persist issue keys |
 | `design_rejected` / terminal routing | Deterministic | Record decision or stop after rejection/revision limit |
-| `architecture` | LLM-supported, deterministic validation | Tech boundaries, APIs, repo structure, testing and release strategy |
-| `jira_plan` | LLM decomposition + deterministic API calls | Epic/stories/tasks; store Jira IDs and deduplicate retries |
-| `approve_implementation` | Human interrupt | Confirm repository target and implementation scope |
-| `inspect_repository` | Deterministic tool node | Clone/read current repo and branch; produce bounded file index |
-| `implement_task` | LLM planning + isolated code tool | Handle one Jira task; preserve existing work and return patch/commit data |
+| `draft_architecture` | OpenAI Structured Outputs when configured; deterministic stack policy without a key | Choose project boundaries, storage/testing decisions, structure, and exact Jira task sequence |
+| `approve_architecture` | Human interrupt | Review the technical plan before paying for code generation |
+| `prepare_coding` | Deterministic | Create the per-run isolated workspace and bounded Jira task queue |
+| `code_next_task` | Local Qdrant + FastEmbed vector retrieval; OpenAI Structured Outputs; deterministic path/secret/size validation | Retrieve relevant existing code from the task workspace, implement one Jira task, preserve previous work, and record sources/output metadata |
+| `finish_coding` | Deterministic | Mark the coding milestone complete; tests are the next milestone |
+| `retry_coding_task` | Deterministic API resume | Retry only the current task, at most twice; preserve earlier task outputs |
 | `verify` | Deterministic tool node | Run checks and map failures to acceptance criteria |
 | `repair_or_escalate` | Conditional | Bounded repair loop; escalate after max attempts |
 | `github_publish` | Deterministic API node | Branch/commits/PR/checks; idempotent operation keys |
@@ -85,6 +86,7 @@ Conditional edges route based on missing answers and approval decisions. Require
 - **LLM:** provider interface returning Pydantic-validated structured output; per-node timeouts, token ceilings, redacted prompts/logs, and usage accounting.
 - **Jira:** Jira Cloud REST v3 adapter for epic/story/subtask create and search; shared project allowlist; deterministic run/item labels; bounded retry after transient transport/429/5xx errors; checkpoint-resumable reconciliation. No write occurs until the full issue plan is approved. User-facing API errors omit raw request and account data.
 - **GitHub:** GitHub REST adapter for repo/branch/commit/PR/checks; fine-grained token, repository allowlist, secret scanning, and human-gated publication.
+- **Coding RAG:** Qdrant embedded persistent storage scoped by run ID; FastEmbed CPU inference using an open model; no embedding API key or remote vector database required. The index stays on the local disk and is mounted on the Docker persistent volume. Indexing skips hidden/secret paths, dependency/build directories, lockfiles, and high-confidence credential-like files. Context is bounded and source metadata is attached to each result.
 - **Execution:** one task at a time in a no-privilege, network-restricted worker; fixed allowlisted commands, CPU/memory/time limits, output truncation, no Docker socket mount.
 - **Deployment:** provider adapter with approval, build provenance, status polling, health check, and rollback metadata.
 - **MCP:** not needed for the first version. Internal typed service interfaces are simpler and safer for fixed integrations. Add an MCP server only when these capabilities must be exposed interoperably to multiple independent clients/agents; it should reuse the same service layer and authorization checks.
@@ -104,8 +106,8 @@ Conditional edges route based on missing answers and approval decisions. Require
 1. **Architecture + repository skeleton** — docs, typed state, FastAPI and React shells, integration interfaces, Docker Compose, smoke checks. (Complete)
 2. **Idea → requirements** — OpenAI structured-output adapter, no-key fallback, clarification loop, validated requirements, approval interrupt, resumable run APIs. (Complete)
 3. **Requirements → design** — structured design, page previews, states/responsive specs, separate approval interrupt, and bounded revisions. (Complete)
-4. **Design → Jira** — structured plan, review gate, Jira Cloud REST adapter, shared `SCRUM` project, issue dedupe, epic/story/subtask hierarchy, mocked integration tests. (Current)
-5. **Jira task → generated code** — architecture plan, workspace abstraction, repository-aware task loop.
+4. **Design → Jira** — structured plan, review gate, Jira Cloud REST adapter, shared `SCRUM` project, issue dedupe, epic/story/subtask hierarchy, mocked integration tests. (Complete)
+5. **Jira task → generated code** — architecture plan, workspace abstraction, repository-aware task loop. (Current)
 6. **Testing + repair** — isolated runner, checks, criteria mapping, bounded repair/escalation.
 7. **GitHub** — repository/branch/commit/PR/check integration and approval gates.
 8. **Deployment** — provider adapter, deploy approval, status/health checks and failure handling.
