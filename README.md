@@ -1,10 +1,10 @@
 # Idea-to-Code
 
-A stateful software-engineering workflow that takes an idea through requirements, design, Jira planning, repository-aware implementation, verification, and deployment. The first three milestones establish a resumable requirements and design workflow with separate human approval gates.
+A stateful software-engineering workflow that takes an idea through requirements, design, Jira planning, repository-aware implementation, verification, and deployment. Milestones 1–4 establish a resumable requirements, design, and Jira-planning workflow with human approval before issues are written.
 
 ## Current milestone
 
-**Milestone 3: Requirements → design.** After requirements approval, a focused Design node produces an implementation-ready specification for navigation, pages/sections/components, user flows, responsive behavior, design tokens, accessibility, UI states, assumptions, and open decisions. The UI renders page previews and a design-system proposal. A separate LangGraph interrupt records design approval, rejection, or bounded revision feedback before Jira planning. With `OPENAI_API_KEY`, requirements and design use OpenAI Structured Outputs validated by Pydantic; without it, deterministic fallbacks create a clearly labeled proposal and preserve open decisions.
+**Milestone 4: Design → Jira.** An approved design and requirements draft produce a Pydantic-validated Jira plan with an epic, user stories, acceptance criteria, and engineering subtasks. The UI lets you review or revise the plan before any Jira write. After approval, the Jira Cloud REST adapter creates and links issues in the shared `SCRUM` project. Deterministic labels allow a resumed/ retried run to reconcile issues and avoid duplicates. With `OPENAI_API_KEY`, planning uses OpenAI Structured Outputs; otherwise, a deterministic planner creates an explicit draft.
 
 ## Architecture and data flow
 
@@ -24,7 +24,7 @@ flowchart TD
   B --> O[Application URL]
 ```
 
-The API creates a run and exposes clarification, requirements approval, design approval, and state retrieval. LangGraph owns typed run state, conditional routing, bounded retries/revisions, checkpointing, and separate human interrupts. Requirements and design nodes use OpenAI Structured Outputs when configured, then validate responses with Pydantic. Local development uses an in-memory checkpointer; production wiring will use PostgreSQL for durable resume. Jira/GitHub/deployment nodes are later milestones.
+The API creates a run and exposes clarification, requirements approval, design approval, Jira-plan approval, Jira creation, and state retrieval. LangGraph owns typed run state, conditional routing, bounded retries/revisions, checkpointing, and separate human interrupts. Requirements, design, and planning nodes use OpenAI Structured Outputs when configured, then validate responses with Pydantic. Local development uses an in-memory checkpointer; Docker includes PostgreSQL for the upcoming durable-checkpointer wiring. Jira writes use the configured Jira Cloud account credentials and are held behind the plan approval interrupt.
 
 See [docs/architecture.md](docs/architecture.md) for the complete system design, state schema, node map, security boundaries, and integration plan.
 
@@ -69,6 +69,6 @@ cd backend && python -m pytest
 cd frontend && npm run build
 ```
 
-Requirements and design generation use `OPENAI_API_KEY` when configured. Jira, GitHub, execution, and deployment APIs are staged for later milestones. Human approval is required before the workflow advances from requirements to design and from design to Jira planning.
+Requirements, design, and Jira plan generation use `OPENAI_API_KEY` when configured. Configure `JIRA_EMAIL` and `JIRA_API_TOKEN` in the local `.env`; the current connected Jira site and shared sample project (`SCRUM`, “My Software Team”) are prefilled in `.env.example`. Check the issue type names if you change projects. The plan is shown for approval before Jira writes. Jira API tokens are managed from Atlassian account security settings; use a dedicated token with only the permissions required to browse/create issues in this project. Do not share the token in chat or commit `.env`.
 
-Jira and GitHub will be configured once for the platform and reused by all generated projects. The connected GitHub owner is `shasneXD`; each project receives its own repository under that owner. Each project also receives its own Jira epic/story/task set in the single configured Jira project. No per-project credential entry is planned.
+Jira and GitHub are configured once for the platform and reused by all generated projects. The connected Jira sample project is `SCRUM`; each run gets a separate epic, stories, and linked subtasks in that shared project. The connected GitHub owner is `shasneXD`; each generated project receives its own repository under that owner. No per-project credential entry is planned.
