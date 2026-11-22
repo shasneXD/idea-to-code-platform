@@ -140,7 +140,11 @@ class VerificationRunner:
         with TemporaryDirectory(prefix="i2c-wp-") as temp:
             directory = Path(temp)
             try:
-                blueprint = wordpress.prepare_blueprint(themes, directory)
+                plugin = None
+                if wordpress.needs_woocommerce(themes):
+                    verification_activity.report(workspace.path.name, "Preparing WooCommerce for the theme smoke test")
+                    plugin = wordpress.woocommerce_package(tools)
+                blueprint = wordpress.prepare_blueprint(themes, directory, woocommerce_zip=plugin)
             except (OSError, ValueError) as exc:
                 return _check(name=wordpress.CHECK_NAME, kind="smoke", status="blocked", summary=str(exc))
             result = VerificationRunner._run_command(
@@ -152,6 +156,8 @@ class VerificationRunner:
         if result["status"] == "passed":
             names = ", ".join(theme.name for theme in themes)
             result["summary"] = f"PHP syntax, theme activation and home page rendering passed for {names}."
+        if plugin:
+            result["woocommerce_version"] = wordpress.WOOCOMMERCE_VERSION
         return result
 
     @staticmethod
@@ -249,6 +255,23 @@ class VerificationRunner:
                 check=False,
             )
             output = (result.stdout + "\n" + result.stderr).strip()
+            summary = "Command completed successfully." if result.returncode == 0 else "Command returned a non-zero exit code."
+            if result.returncode and name == wordpress.CHECK_NAME:
+                for line in output.splitlines():
+                    if not line.startswith("I2C_PHP_FATAL "):
+                        continue
+                    try:
+                        diagnostic = json.loads(line.removeprefix("I2C_PHP_FATAL "))
+                    except (ValueError, TypeError):
+                        continue
+                    if not isinstance(diagnostic, list) or len(diagnostic) != 3:
+                        continue
+                    message, file, number = diagnostic
+                    if not isinstance(message, str) or not isinstance(file, str) or not isinstance(number, int):
+                        continue
+                    summary = f"{file}:{number} — {message.removesuffix(f' in {file}:{number}')}"[:1200]
+                    output = summary
+                    break
             return _check(
                 name=name,
                 kind=kind,
@@ -257,7 +280,7 @@ class VerificationRunner:
                 exit_code=result.returncode,
                 duration_ms=round((time.monotonic() - started) * 1000),
                 output=output,
-                summary="Command completed successfully." if result.returncode == 0 else "Command returned a non-zero exit code.",
+                summary=summary,
             )
         except subprocess.TimeoutExpired as exc:
             output = "\n".join(value for value in (exc.stdout, exc.stderr) if isinstance(value, str))

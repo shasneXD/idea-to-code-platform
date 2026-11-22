@@ -6,15 +6,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fastapi.testclient import TestClient
-from langgraph.checkpoint.memory import MemorySaver
-from langgraph.types import Command
-
 from app import main
 from app.services.coding_workspace import CodingWorkspace
 from app.services.frontend_scaffold import bootstrap_frontend
 from app.services.verification import AcceptanceReviewer, VerificationRunner
 from app.workflow.graph import build_graph
+from fastapi.testclient import TestClient
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import Command
 
 
 def test_verification_blocks_when_workspace_has_no_test_or_build_commands(tmp_path: Path) -> None:
@@ -372,7 +371,8 @@ def test_verify_after_scaffold_resumes_only_verification_from_sqlite(monkeypatch
         assert result["coding_task_index"] == 1
 
 
-def test_wordpress_verification_reuses_checkpoint_and_picks_theme_action(monkeypatch, tmp_path):
+@pytest.mark.parametrize("legacy_shop_failure", [False, True])
+def test_wordpress_verification_reuses_checkpoint_and_picks_theme_action(monkeypatch, tmp_path, legacy_shop_failure):
     import zipfile
 
     from app.services import wordpress
@@ -390,23 +390,33 @@ def test_wordpress_verification_reuses_checkpoint_and_picks_theme_action(monkeyp
     (theme / "index.php").write_text("<?php echo 'Candles';")
     (theme / ".env").write_text("test marker")
     (theme / "linked.txt").symlink_to(tmp_path / "runs.sqlite")
+    previous = {"kind": "setup", "status": "blocked", "name": "Test/build setup"}
+    retries = {"verification": 2}
+    if legacy_shop_failure:
+        (theme / "woocommerce").mkdir()
+        previous = {"kind": "smoke", "status": "failed", "name": wordpress.CHECK_NAME, "command": ["wp-playground-cli"]}
+        retries["wordpress_setup"] = 1
+        plugin = tmp_path / "fixture-plugin.zip"
+        plugin.write_bytes(b"test-only plugin fixture")
+        monkeypatch.setattr(wordpress, "woocommerce_package", lambda tools: plugin)
     base = f"/api/runs/{run_id}"
     with TestClient(main.app) as client:
         main.graph.update_state(main._thread_config(run_id), {
             "run_id": run_id, "status": "completed", "current_stage": "verification",
             "requirements_approved": True, "design_approved": True, "coding_tasks": [],
-            "coding_workspace_path": str(workspace.path), "retry_counts": {"verification": 2},
+            "coding_workspace_path": str(workspace.path), "retry_counts": retries,
             "verification_results": {"status": "needs_human"},
-            "test_results": {"checks": [{"kind": "setup", "status": "blocked", "name": "Test/build setup"}]},
+            "test_results": {"checks": [previous]},
         }, as_node="verify_generated_code")
         restored = client.get(base).json()
         assert restored["wordpress_setup"]["first_check"]
+        assert restored["wordpress_setup"]["dependency_recheck"] is legacy_shop_failure
         assert not restored["wordpress_setup"]["ready"]
         assert not restored["verification_results"]["frontend_bootstrap_available"]
         assert client.post(base + "/verification/frontend-scaffold").status_code == 409
         assert not (workspace.path / "frontend").exists()
         assert client.post(base + "/verification/retry").status_code == 409
-        assert client.get(base).json()["retry_counts"] == {"verification": 2}
+        assert client.get(base).json()["retry_counts"] == retries
         cli = wordpress.playground_cli(root)
         cli.parent.mkdir(parents=True)
         cli.touch(mode=0o755)
@@ -418,6 +428,11 @@ def test_wordpress_verification_reuses_checkpoint_and_picks_theme_action(monkeyp
             work = kwargs["cwd"]
             spec = json.loads((work / "blueprint.json").read_text())
             assert spec["features"]["networking"] is False
+            installs = [s for s in spec["steps"] if s["step"] == "installPlugin"]
+            assert bool(installs) is legacy_shop_failure
+            if installs:
+                assert installs[0]["options"]["activate"]
+                assert (work / installs[0]["pluginData"]["path"]).read_bytes() == plugin.read_bytes()
             assert any(s["step"] == "activateTheme" and s["themeFolderName"] == theme.name for s in spec["steps"])
             with zipfile.ZipFile(work / "theme-0.zip") as bundle:
                 assert set(bundle.namelist()) == {"candle-shop-theme/style.css", "candle-shop-theme/index.php"}
@@ -427,10 +442,32 @@ def test_wordpress_verification_reuses_checkpoint_and_picks_theme_action(monkeyp
         checked = client.post(base + "/verification/retry").json()
         check = next(c for c in checked["test_results"]["checks"] if c["name"] == wordpress.CHECK_NAME)
         assert check["status"] == "passed" and check["kind"] == "smoke"
+        if legacy_shop_failure:
+            assert check["woocommerce_version"] == wordpress.WOOCOMMERCE_VERSION
+            assert checked["retry_counts"]["woocommerce_setup"] == 1
         assert checked["test_results"]["status"] == "failed"  # The independent file scan caught .env.
         assert checked["requirements_approved"] and checked["design_approved"]
         assert not checked["wordpress_setup"]["first_check"]
         assert client.post(base + "/verification/retry").status_code == 409
+
+
+def test_woocommerce_cache_requires_matching_package(monkeypatch, tmp_path):
+    import hashlib
+    from io import BytesIO
+
+    from app.services import wordpress
+
+    payload = b"trusted fixture"
+    monkeypatch.setattr(wordpress, "WOOCOMMERCE_SHA256", hashlib.sha256(payload).hexdigest())
+    monkeypatch.setattr(wordpress, "urlopen", lambda url, timeout: BytesIO(b"incomplete"))
+    with pytest.raises(ValueError, match="SHA-256"):
+        wordpress.woocommerce_package(tmp_path)
+    assert not list(tmp_path.iterdir())
+    monkeypatch.setattr(wordpress, "urlopen", lambda url, timeout: BytesIO(payload))
+    cached = wordpress.woocommerce_package(tmp_path)
+    assert cached.read_bytes() == payload
+    monkeypatch.setattr(wordpress, "urlopen", lambda *args, **kwargs: pytest.fail("unnecessary download"))
+    assert wordpress.woocommerce_package(tmp_path) == cached
 
 
 def test_only_complete_storefront_qualifies_for_react_setup(tmp_path):

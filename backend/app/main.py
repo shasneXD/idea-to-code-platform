@@ -680,7 +680,12 @@ def _wordpress_setup(run_id: str, state: dict) -> dict | None:
     if not themes:
         return None
     checks = state.get("test_results", {}).get("checks", [])
-    attempted = any(c.get("name") == wordpress.CHECK_NAME and c.get("command") for c in checks)
+    previous = next((c for c in checks if c.get("name") == wordpress.CHECK_NAME), {})
+    retries = state.get("retry_counts", {})
+    # Saved runs can have exhausted both retries in the earlier, WordPress-only environment.
+    dependency_recheck = bool(previous.get("command") and previous.get("status") == "failed"
+                              and not previous.get("woocommerce_version") and not retries.get("woocommerce_setup")
+                              and wordpress.needs_woocommerce(themes))
     command = ["npm", "install", "--prefix", str(wordpress.tool_directory(root)), wordpress.PLAYGROUND_PACKAGE]
     if os.getenv("IDEA_TO_CODE_COMPOSE") == "1":
         command = ["docker", "compose", "exec", "api", *command]
@@ -688,7 +693,9 @@ def _wordpress_setup(run_id: str, state: dict) -> dict | None:
         "themes": [p.name for p in themes],
         "ready": wordpress.playground_cli(root).is_file(),
         "install_command": shlex.join(command),
-        "first_check": not attempted and not state.get("retry_counts", {}).get("wordpress_setup"),
+        "first_check": dependency_recheck or (not previous.get("command") and not retries.get("wordpress_setup")
+                                               and not retries.get("woocommerce_setup")),
+        "dependency_recheck": dependency_recheck,
     }
 
 
@@ -745,7 +752,7 @@ def _execute_verification(run_id: str, *, retry: bool) -> None:
     if after_setup:
         counts["verified_after_setup"] = 1
     elif first_wordpress_check:
-        counts["wordpress_setup"] = 1
+        counts["woocommerce_setup" if wp["dependency_recheck"] else "wordpress_setup"] = 1
     elif retry:
         counts["verification"] += 1
 
