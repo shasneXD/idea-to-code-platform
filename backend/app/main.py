@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -20,6 +21,7 @@ from app.workflow.graph import build_graph
 from app.workflow.state import ApprovalRecord, WorkflowEvent, WorkflowState
 
 graph = build_graph()
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -78,6 +80,10 @@ class ClarificationAnswersRequest(BaseModel):
 class RequirementsApprovalRequest(BaseModel):
     decision: str = Field(pattern="^(approved|changes_requested|rejected)$")
     feedback: str = Field(default="", max_length=2000)
+
+
+class CodingRecoveryRequest(BaseModel):
+    reason: str = Field(min_length=8, max_length=1000)
 
 
 class ImportRunRequest(BaseModel):
@@ -456,7 +462,8 @@ def approve_architecture(run_id: str, request: RequirementsApprovalRequest) -> d
             ),
             config=config,
         )
-    except Exception:  # noqa: BLE001 - keep implementation details in server logs
+    except Exception:
+        logger.exception("coding_task_execution_failed", extra={"run_id": run_id, "entrypoint": "architecture_approval"})
         _record_workflow_failure(
             run_id,
             "CODING_TASK_FAILED",
@@ -496,11 +503,56 @@ def retry_coding_task(run_id: str) -> dict:
     )
     try:
         graph.invoke(None, config=config)
-    except Exception:  # noqa: BLE001 - checkpoint remains resumable at the current task
+    except Exception:
+        logger.exception("coding_task_execution_failed", extra={"run_id": run_id, "entrypoint": "coding_retry"})
         _record_workflow_failure(
             run_id,
             "CODING_TASK_FAILED",
             "Code generation failed again. Inspect backend logs; the task workspace and previous task results are preserved.",
         )
         return _run_response(run_id)
+    return _run_response(run_id)
+
+
+@app.post("/api/runs/{run_id}/coding/recover")
+def recover_coding_task(run_id: str, request: CodingRecoveryRequest) -> dict:
+    """Allow one human-authorized recovery after bounded automated retries."""
+    config = _thread_config(run_id)
+    snapshot = graph.get_state(config)
+    if not snapshot.values:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if "code_next_task" not in snapshot.next:
+        raise HTTPException(status_code=409, detail="This run has no pending coding task to recover")
+
+    retry_counts = snapshot.values.get("retry_counts", {})
+    if retry_counts.get("coding", 0) < 2:
+        raise HTTPException(status_code=409, detail="Use the standard coding retry before requesting recovery")
+    if retry_counts.get("coding_recoveries", 0) >= 1:
+        raise HTTPException(status_code=409, detail="The one human-authorized coding recovery has already been used")
+
+    graph.update_state(
+        config,
+        {
+            "retry_counts": {**retry_counts, "coding": 0, "coding_recoveries": 1},
+            "status": "running",
+            "errors": [error for error in snapshot.values.get("errors", []) if error.get("code") != "CODING_TASK_FAILED"],
+            "events": [
+                {
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "stage": "coding",
+                    "message": f"Human-authorized recovery for the pending task: {request.reason.strip()}",
+                    "kind": "info",
+                }
+            ],
+        },
+    )
+    try:
+        graph.invoke(None, config=config)
+    except Exception:
+        logger.exception("coding_task_execution_failed", extra={"run_id": run_id, "entrypoint": "human_recovery"})
+        _record_workflow_failure(
+            run_id,
+            "CODING_TASK_FAILED",
+            "The recovered coding task failed. The backend log now contains its traceback; the workspace and completed tasks are preserved.",
+        )
     return _run_response(run_id)
