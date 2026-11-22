@@ -47,6 +47,8 @@ type Architecture = {
   implementation_plan: { jira_task_key: string; summary: string; dependencies: string[]; acceptance_criteria: string[] }[]
 }
 type CodingTask = { jira_task_key: string; summary: string; status: string; implementation_summary?: string }
+type VerificationCheck = { name: string; kind: string; status: string; command?: string[] | null; duration_ms?: number; summary?: string; output?: string }
+type AcceptanceAssessment = { jira_task_key: string; criterion: string; status: string; evidence_paths: string[]; explanation: string }
 type PendingAction = {
   kind: 'clarification' | 'requirements_approval' | 'design_approval' | 'jira_plan_approval' | 'architecture_approval'
   questions?: Clarification[]
@@ -67,7 +69,10 @@ type Run = {
   architecture_feedback?: string
   coding_tasks?: CodingTask[]
   coding_task_index?: number
-  retry_counts?: { coding?: number; coding_recoveries?: number }
+  retry_counts?: { coding?: number; coding_recoveries?: number; verification?: number }
+  test_results?: { status: string; checks: VerificationCheck[] }
+  acceptance_criteria_results?: AcceptanceAssessment[]
+  verification_results?: { status: string; criteria_review_status?: string; criteria_review_reason?: string }
   coding_workspace_path?: string
   coding_results?: {
     jira_task_key: string
@@ -281,6 +286,19 @@ export default function App() {
     }
   }
 
+  async function runVerification(retry = false) {
+    if (!run) return
+    setBusy(true)
+    setError('')
+    try {
+      setRun(await request<Run>(`/api/runs/${run.run_id}/verification/${retry ? 'retry' : 'start'}`, { method: 'POST' }))
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not run verification')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function importBackup(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
     if (!file) return
@@ -441,7 +459,29 @@ export default function App() {
           </>}
         </section>}
 
-        {run.status === 'completed' && run.current_stage === 'coding' && <p className="completion-note">Coding milestone complete. Run tests and acceptance-criteria review in the next milestone.</p>}
+        {run.status === 'completed' && run.current_stage === 'coding' && <section className="review-panel">
+          <div className="eyebrow">MILESTONE 6 · TEST AND REVIEW</div>
+          <h3>Coding is complete. Verify the saved workspace.</h3>
+          <p>This runs the project’s configured tests, lint, type-check and build scripts, then reviews implementation evidence against the Jira task criteria. It does not regenerate code. Project scripts execute under the backend account; review the generated project first. If an OpenAI API key is configured, criteria review may use API credits.</p>
+          <button className="action-button" disabled={busy} onClick={() => runVerification()}>{busy ? 'Running checks…' : 'Run tests and review'}</button>
+        </section>}
+        {run.verification_results && <section className="review-panel verification-panel">
+          <div className="eyebrow">VERIFICATION · {run.verification_results.status.replaceAll('_', ' ')}</div>
+          <h3>Test and build checks</h3>
+          {run.test_results?.checks.map((check, index) => <details className="requirement-list verification-check" key={`${check.name}-${index}`}>
+            <summary><strong>{check.name}</strong><span className={`verification-status ${check.status}`}>{check.status}</span><small>{check.summary}</small></summary>
+            {check.command && <p>Command: <code>{check.command.join(' ')}</code></p>}
+            {check.duration_ms !== undefined && <p>Duration: {(check.duration_ms / 1000).toFixed(1)}s</p>}
+            {check.output && <pre>{check.output}</pre>}
+          </details>)}
+          <h3>Jira acceptance criteria</h3>
+          {run.acceptance_criteria_results?.length ? run.acceptance_criteria_results.map((item, index) => <div className="requirement-list" key={`${item.jira_task_key}-${index}`}>
+            <strong><code>{item.jira_task_key}</code> · {item.status.replaceAll('_', ' ')}</strong><p>{item.criterion}</p><small>{item.explanation}</small>{item.evidence_paths.length > 0 && <p>Evidence: {item.evidence_paths.map(path => <code key={path}>{path} </code>)}</p>}
+          </div>) : <p>No Jira acceptance criteria were available for automated review.</p>}
+          {run.verification_results.criteria_review_reason && <p>{run.verification_results.criteria_review_reason}</p>}
+          {run.verification_results.status !== 'passed' && (run.retry_counts?.verification ?? 0) < 2 && <button className="secondary-button retry-button" disabled={busy} onClick={() => runVerification(true)}>{busy ? 'Retrying checks…' : 'Rerun checks after reviewing'}</button>}
+          {run.verification_results.status === 'passed' && <p className="completion-note">Tests passed and acceptance criteria are supported by the reviewed evidence.</p>}
+        </section>}
         {run.status === 'completed' && !run.jira_issue_map && <p className="completion-note">Design approved. This run is ready for Jira planning.</p>}
         {run.status === 'failed' && run.next_nodes?.includes('create_jira_issues') && <button className="secondary-button retry-button" disabled={busy || !run.integrations?.jira_configured} onClick={retryJira}>{busy ? 'Retrying…' : 'Retry Jira creation'}</button>}
         {run.status === 'failed' && <p className="error" role="alert">{run.errors?.[run.errors.length - 1]?.message ?? 'The workflow failed. Review its error details before continuing.'}</p>}

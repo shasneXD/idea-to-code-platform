@@ -556,3 +556,74 @@ def recover_coding_task(run_id: str, request: CodingRecoveryRequest) -> dict:
             "The recovered coding task failed. The backend log now contains its traceback; the workspace and completed tasks are preserved.",
         )
     return _run_response(run_id)
+
+
+def _run_verification(run_id: str, *, retry: bool) -> dict:
+    config = _thread_config(run_id)
+    snapshot = graph.get_state(config)
+    if not snapshot.values:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if snapshot.values.get("coding_task_index", 0) < len(snapshot.values.get("coding_tasks", [])):
+        raise HTTPException(status_code=409, detail="Finish coding all Jira tasks before running verification")
+    if snapshot.values.get("current_stage") not in {"coding", "verification"}:
+        raise HTTPException(status_code=409, detail="This run is not ready for verification")
+
+    verification = snapshot.values.get("verification_results")
+    retry_counts = snapshot.values.get("retry_counts", {})
+    if retry:
+        if not verification:
+            raise HTTPException(status_code=409, detail="Verification has not been run yet")
+        if verification.get("status") == "passed":
+            raise HTTPException(status_code=409, detail="Verification already passed")
+        retries = retry_counts.get("verification", 0)
+        if retries >= 2:
+            raise HTTPException(status_code=409, detail="Verification retry limit reached; review failures and workspace manually")
+    else:
+        if (
+            snapshot.values.get("status") != "completed"
+            or snapshot.values.get("current_stage") != "coding"
+            or not snapshot.values.get("coding_workspace_path")
+        ):
+            raise HTTPException(status_code=409, detail="A completed coding workspace is required to start verification")
+        if verification:
+            raise HTTPException(status_code=409, detail="Verification already exists; use the retry action if it needs another run")
+        retries = 0
+
+    graph.update_state(
+        config,
+        {
+            "current_stage": "verification",
+            "status": "running",
+            "retry_counts": {**retry_counts, "verification": retries + 1 if retry else 0},
+            "events": [
+                {
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "stage": "verification",
+                    "message": "Started verification from the saved coding workspace.",
+                    "kind": "info",
+                }
+            ],
+        },
+    )
+    try:
+        graph.invoke(Command(goto="verify_generated_code"), config=config)
+    except Exception:
+        logger.exception("verification_execution_failed", extra={"run_id": run_id, "retry": retry})
+        _record_workflow_failure(
+            run_id,
+            "VERIFICATION_FAILED",
+            "Verification could not complete. Review the backend log; generated files are preserved.",
+        )
+    return _run_response(run_id)
+
+
+@app.post("/api/runs/{run_id}/verification/start")
+def start_verification(run_id: str) -> dict:
+    """Run tests and acceptance review against the saved coding workspace."""
+    return _run_verification(run_id, retry=False)
+
+
+@app.post("/api/runs/{run_id}/verification/retry")
+def retry_verification(run_id: str) -> dict:
+    """Re-run checks after a human has inspected or changed the workspace."""
+    return _run_verification(run_id, retry=True)

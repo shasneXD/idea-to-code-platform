@@ -70,10 +70,10 @@ Large file contents and tool logs belong in object storage/workspace; state stor
 | `approve_architecture` | Human interrupt | Review the technical plan before paying for code generation |
 | `prepare_coding` | Deterministic | Create the per-run isolated workspace and bounded Jira task queue |
 | `code_next_task` | Local Qdrant + FastEmbed vector retrieval; OpenAI Structured Outputs; deterministic path/secret/size validation | Retrieve relevant existing code from the task workspace, implement one Jira task, preserve previous work, and record sources/output metadata |
-| `finish_coding` | Deterministic | Mark the coding milestone complete; tests are the next milestone |
+| `finish_coding` | Deterministic | Mark task-by-task implementation complete and retain the run checkpoint |
 | `retry_coding_task` | Deterministic API resume | Retry only the current task, at most twice; preserve earlier task outputs |
-| `verify` | Deterministic tool node | Run checks and map failures to acceptance criteria |
-| `repair_or_escalate` | Conditional | Bounded repair loop; escalate after max attempts |
+| `verify_generated_code` | Deterministic runner + optional OpenAI review | Run configured checks in the saved workspace, scan for likely secrets, and compare each Jira acceptance criterion against supplied source evidence |
+| `verification/start` and `verification/retry` | Human-triggered API resume | Run or rerun checks without restarting earlier workflow nodes; cap reruns at two |
 | `github_publish` | Deterministic API node | Branch/commits/PR/checks; idempotent operation keys |
 | `approve_deploy` | Human interrupt | Explicit release approval |
 | `deploy` / `health_check` | Deterministic API nodes | Deploy, poll, verify URL; diagnose failures |
@@ -108,7 +108,9 @@ Conditional edges route based on missing answers and approval decisions. Require
 3. **Requirements → design** — structured design, page previews, states/responsive specs, separate approval interrupt, and bounded revisions. (Complete)
 4. **Design → Jira** — structured plan, review gate, Jira Cloud REST adapter, shared `SCRUM` project, issue dedupe, epic/story/subtask hierarchy, mocked integration tests. (Complete)
 5. **Jira task → generated code** — architecture plan, workspace abstraction, repository-aware task loop. (Current)
-6. **Testing + repair** — isolated runner, checks, criteria mapping, bounded repair/escalation.
+6. **Testing + acceptance review** — configured checks, source-based Jira criteria review, secret-pattern scan, checkpointed results, bounded human-triggered reruns. (Complete)
 7. **GitHub** — repository/branch/commit/PR/check integration and approval gates.
 8. **Deployment** — provider adapter, deploy approval, status/health checks and failure handling.
 9. **Complete UI + observability** — event stream, review screens, run history, trace/cost views, polish.
+
+Verification is an explicit user action because it executes the generated project's configured scripts. The runner passes a small environment allowlist and does not install dependencies, but it runs under the backend process's operating-system account; it is not a container or OS sandbox. The user should review generated commands before starting checks. The acceptance reviewer returns `unclear` if the LLM is unavailable or omits a criterion; no automated pass is inferred in those cases. Automated code repair is not part of this milestone; a person can change the preserved workspace and request up to two retests.

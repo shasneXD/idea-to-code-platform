@@ -98,6 +98,7 @@ class WorkflowState(TypedDict, total=False):
     typecheck_results: dict[str, Any]
     build_result: dict[str, Any]
     acceptance_criteria_results: list[dict[str, Any]]
+    verification_results: dict[str, Any]
     deployment_approval: bool
     deployment: dict[str, Any]
     health_check: dict[str, Any]

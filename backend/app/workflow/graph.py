@@ -21,6 +21,7 @@ from app.services.requirements_generator import (
     RequirementsGenerator,
     get_requirements_generator,
 )
+from app.services.verification import AcceptanceReviewer, VerificationRunner
 from app.workflow.jira_plan import JiraPlan
 from app.workflow.state import WorkflowState
 
@@ -48,6 +49,8 @@ def build_graph(
     coding_agent: CodingAgent | None = None,
     coding_workspace_factory: Any | None = None,
     code_retriever: CodeRetriever | None = None,
+    verification_runner: VerificationRunner | None = None,
+    acceptance_reviewer: AcceptanceReviewer | None = None,
 ):
     """Build a resumable requirements-to-task-code workflow."""
     requirements_agent = requirements_generator or get_requirements_generator()
@@ -58,6 +61,8 @@ def build_graph(
     code_agent = coding_agent or get_coding_agent()
     workspace_builder = coding_workspace_factory or CodingWorkspace
     retriever = code_retriever or CodeRetriever()
+    verifier = verification_runner or VerificationRunner()
+    acceptance_review = acceptance_reviewer or AcceptanceReviewer()
     graph = StateGraph(WorkflowState)
 
     def initialize_run(state: WorkflowState) -> dict[str, Any]:
@@ -592,6 +597,39 @@ def build_graph(
             "events": [_event("coding", f"Implemented {len(state.get('coding_results', []))} Jira tasks. Verification is the next milestone.")],
         }
 
+    def verify_generated_code(state: WorkflowState) -> dict[str, Any]:
+        workspace = workspace_builder(state["run_id"])
+        files = workspace.inspect()
+        test_report = verifier.run(workspace)
+        criteria_report = acceptance_review.review(
+            tasks=state.get("coding_tasks", []),
+            files=files,
+        )
+        assessments = criteria_report.get("assessments", [])
+        criteria_statuses = {item.get("status") for item in assessments}
+        if test_report["status"] == "failed" or "not_met" in criteria_statuses:
+            overall = "failed"
+        elif test_report["status"] == "blocked" or criteria_report.get("status") != "reviewed" or "unclear" in criteria_statuses:
+            overall = "needs_human"
+        else:
+            overall = "passed"
+        return {
+            "current_stage": "verification",
+            "status": "completed",
+            "test_results": test_report,
+            "lint_results": [item for item in test_report["checks"] if item["kind"] == "lint"],
+            "typecheck_results": [item for item in test_report["checks"] if item["kind"] == "typecheck"],
+            "build_result": next((item for item in test_report["checks"] if item["kind"] == "build"), {}),
+            "acceptance_criteria_results": assessments,
+            "verification_results": {
+                "status": overall,
+                "criteria_review_status": criteria_report.get("status"),
+                "criteria_review_reason": criteria_report.get("reason"),
+                "completed_at": _utc_now(),
+            },
+            "events": [_event("verification", f"Verification finished with status: {overall}.", "error" if overall == "failed" else "info")],
+        }
+
     def architecture_rejected(state: WorkflowState) -> dict[str, Any]:
         decision = "changes_requested" if state.get("architecture_feedback") else "rejected"
         if decision == "changes_requested":
@@ -668,6 +706,7 @@ def build_graph(
     graph.add_node("prepare_coding", prepare_coding)
     graph.add_node("code_next_task", code_next_task)
     graph.add_node("finish_coding", finish_coding)
+    graph.add_node("verify_generated_code", verify_generated_code)
     graph.add_node("architecture_rejected", architecture_rejected)
     graph.add_node("jira_plan_rejected", jira_plan_rejected)
     graph.add_node("design_rejected", design_rejected)
@@ -713,6 +752,7 @@ def build_graph(
     graph.add_edge("prepare_coding", "code_next_task")
     graph.add_conditional_edges("code_next_task", route_coding_loop, {"code": "code_next_task", "finish": "finish_coding"})
     graph.add_edge("finish_coding", END)
+    graph.add_edge("verify_generated_code", END)
     graph.add_edge("architecture_rejected", END)
     graph.add_edge("jira_plan_rejected", END)
     graph.add_edge("requirements_rejected", END)
