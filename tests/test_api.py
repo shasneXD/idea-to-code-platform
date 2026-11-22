@@ -1,5 +1,8 @@
+from types import SimpleNamespace
+
 from fastapi.testclient import TestClient
 
+from app import main
 from app.main import app, settings
 
 
@@ -190,3 +193,45 @@ def test_requirements_change_request_requires_feedback() -> None:
         json={"decision": "changes_requested", "feedback": "  "},
     )
     assert response.status_code == 422
+
+
+def test_coding_recovery_is_human_authorized_and_single_use(monkeypatch) -> None:
+    state = {
+        "run_id": "coding-recovery-run",
+        "idea": "Create a flower shop website",
+        "status": "failed",
+        "current_stage": "coding",
+        "retry_counts": {"coding": 2},
+        "errors": [{"code": "CODING_TASK_FAILED", "message": "Previous failure"}],
+        "events": [],
+        "coding_tasks": [{"jira_task_key": "SCRUM-59", "summary": "Implement requirement 1", "status": "queued"}],
+        "coding_task_index": 0,
+    }
+
+    class FakeGraph:
+        def get_state(self, _config):
+            return SimpleNamespace(values=state.copy(), next=("code_next_task",))
+
+        def update_state(self, _config, values):
+            state.update(values)
+
+        def invoke(self, *_args, **_kwargs):
+            return None
+
+    monkeypatch.setattr(main, "graph", FakeGraph())
+    client = TestClient(app)
+    recovered = client.post(
+        "/api/runs/coding-recovery-run/coding/recover",
+        json={"reason": "Verified the API key and organization billing"},
+    )
+
+    assert recovered.status_code == 200
+    assert recovered.json()["retry_counts"] == {"coding": 0, "coding_recoveries": 1}
+    assert recovered.json()["status"] == "running"
+    assert recovered.json()["errors"] == []
+
+    repeated = client.post(
+        "/api/runs/coding-recovery-run/coding/recover",
+        json={"reason": "Trying to recover a second time"},
+    )
+    assert repeated.status_code == 409
