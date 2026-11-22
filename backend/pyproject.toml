@@ -43,4 +43,4 @@ target-version = "py312"
 
 
 [tool.setuptools.package-data]
-"app.services" = ["wordpress_preview.cjs"]
+"app.services" = ["wordpress_preview.cjs", "preview_assets/*.php", "preview_assets/*.jpg"]
