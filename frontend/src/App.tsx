@@ -67,6 +67,7 @@ type Run = {
   architecture_feedback?: string
   coding_tasks?: CodingTask[]
   coding_task_index?: number
+  retry_counts?: { coding?: number; coding_recoveries?: number }
   coding_workspace_path?: string
   coding_results?: {
     jira_task_key: string
@@ -262,6 +263,24 @@ export default function App() {
     }
   }
 
+  async function recoverCoding() {
+    if (!run) return
+    const reason = window.prompt('What did you check or fix before resuming? This authorizes one more OpenAI coding attempt.')
+    if (!reason?.trim()) return
+    setBusy(true)
+    setError('')
+    try {
+      setRun(await request<Run>(`/api/runs/${run.run_id}/coding/recover`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: reason.trim() }),
+      }))
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not recover the coding task')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function importBackup(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
     if (!file) return
@@ -415,7 +434,11 @@ export default function App() {
           {run.coding_workspace_path && <p>Isolated workspace: <code>{run.coding_workspace_path}</code></p>}
           <ol>{run.coding_tasks.map(task => <li key={task.jira_task_key}><code>{task.jira_task_key}</code> {task.summary} — {task.status.replaceAll('_', ' ')}{task.implementation_summary ? `: ${task.implementation_summary}` : ''}</li>)}</ol>
           {run.coding_results?.map(result => <div className="requirement-list" key={result.jira_task_key}><strong>{result.jira_task_key}: {result.summary}</strong><p>{result.retrieval ?? 'RAG'} retrieved context from {result.retrieved_sources?.length ?? 0} file(s), indexing {result.indexed_chunks ?? 0} code chunk(s).</p>{result.retrieved_sources?.map(source => <p key={`${result.jira_task_key}-${source.path}`}><code>{source.path}:{source.start_line}-{source.end_line}</code> · relevance {source.score.toFixed(2)}</p>)}<ul>{result.files.map(file => <li key={file.path}><code>{file.path}</code> — {file.purpose}</li>)}</ul></div>)}
-          {run.status === 'failed' && run.next_nodes?.includes('code_next_task') && <button className="secondary-button retry-button" disabled={busy} onClick={retryCoding}>{busy ? 'Retrying…' : 'Retry current coding task'}</button>}
+          {run.status === 'failed' && run.next_nodes?.includes('code_next_task') && (run.retry_counts?.coding ?? 0) < 2 && <button className="secondary-button retry-button" disabled={busy} onClick={retryCoding}>{busy ? 'Retrying…' : 'Retry current coding task'}</button>}
+          {run.status === 'failed' && run.next_nodes?.includes('code_next_task') && (run.retry_counts?.coding ?? 0) >= 2 && (run.retry_counts?.coding_recoveries ?? 0) < 1 && <>
+            <p>Automated retries are exhausted. After checking the backend error and API billing, you can authorize one recovery attempt for this task. It may use API credits.</p>
+            <button className="secondary-button retry-button" disabled={busy} onClick={recoverCoding}>{busy ? 'Resuming…' : 'Resume after investigation'}</button>
+          </>}
         </section>}
 
         {run.status === 'completed' && run.current_stage === 'coding' && <p className="completion-note">Coding milestone complete. Run tests and acceptance-criteria review in the next milestone.</p>}
