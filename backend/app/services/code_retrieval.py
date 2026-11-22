@@ -192,3 +192,68 @@ class CodeRetriever:
             if close:
                 close()
 
+    @staticmethod
+    def include_existing_edit_targets(
+        *,
+        result: dict[str, Any],
+        files: list[dict[str, Any]],
+        paths: set[str],
+    ) -> dict[str, Any]:
+        """Add complete existing targets to RAG context before a guarded edit retry."""
+        files_by_path = {file["path"]: file for file in files}
+        selected = {item["path"]: item for item in result["context_files"]}
+        required: set[str] = set()
+
+        for path in paths:
+            file = files_by_path.get(path)
+            if file is None:
+                raise ValueError(f"Cannot add {path!r} to coding context because it is not in the workspace.")
+            existing = selected.get(path)
+            if existing is not None:
+                if not existing.get("editable") or existing.get("complete_file_content") is None:
+                    raise ValueError(f"Existing target {path!r} is too large for a safe in-context edit.")
+                required.add(path)
+                continue
+
+            content = file["content"]
+            if len(content) > MAX_EDITABLE_FILE_CHARS:
+                raise ValueError(f"Existing target {path!r} is too large for a safe in-context edit.")
+            selected[path] = {
+                "path": path,
+                "score": 1.0,
+                "start_line": 1,
+                "end_line": content.count("\n") + (0 if content.endswith("\n") else 1),
+                "retrieved_snippet": content,
+                "complete_file_content": content,
+                "editable": True,
+                "context_reason": "Existing target added after the first response identified it.",
+            }
+            required.add(path)
+
+        context_files = list(selected.values())
+
+        def context_size(item: dict[str, Any]) -> int:
+            complete = item.get("complete_file_content")
+            return len(complete if complete is not None else item.get("retrieved_snippet", ""))
+
+        while sum(context_size(item) for item in context_files) > MAX_CONTEXT_CHARS:
+            removable = next(
+                (index for index in range(len(context_files) - 1, -1, -1) if context_files[index]["path"] not in required),
+                None,
+            )
+            if removable is None:
+                raise ValueError("Required existing targets exceed the safe coding context size limit.")
+            context_files.pop(removable)
+
+        updated = {**result, "context_files": context_files}
+        updated["sources"] = [
+            {
+                "path": item["path"],
+                "score": item["score"],
+                "start_line": item["start_line"],
+                "end_line": item["end_line"],
+            }
+            for item in context_files
+        ]
+        return updated
+
