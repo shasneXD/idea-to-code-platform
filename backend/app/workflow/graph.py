@@ -10,6 +10,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import RetryPolicy, interrupt
 
 from app.config import settings
+from app.services import verification_activity
 from app.services.architecture_generator import ArchitectureGenerator, get_architecture_generator
 from app.services.code_retrieval import CodeRetriever
 from app.services.coding_agent import CodingAgent, get_coding_agent
@@ -599,11 +600,15 @@ def build_graph(
 
     def verify_generated_code(state: WorkflowState) -> dict[str, Any]:
         workspace = workspace_builder(state["run_id"])
+        verification_activity.report(state["run_id"], "Inspecting generated files and project setup")
         files = workspace.inspect()
         test_report = verifier.run(workspace)
+        verification_activity.report(state["run_id"], "Reviewing Jira acceptance criteria")
         criteria_report = acceptance_review.review(
             tasks=state.get("coding_tasks", []),
             files=files,
+            checks=test_report["checks"],
+            design=state.get("design_spec", {}),
         )
         assessments = criteria_report.get("assessments", [])
         criteria_statuses = {item.get("status") for item in assessments}
@@ -707,6 +712,9 @@ def build_graph(
     graph.add_node("prepare_coding", prepare_coding)
     graph.add_node("code_next_task", code_next_task)
     graph.add_node("finish_coding", finish_coding)
+    # The API applies the user action as this node on existing or completed threads.
+    graph.add_node("queue_verification", lambda _: {})
+    graph.add_edge("queue_verification", "verify_generated_code")
     graph.add_node("verify_generated_code", verify_generated_code)
     graph.add_node("architecture_rejected", architecture_rejected)
     graph.add_node("jira_plan_rejected", jira_plan_rejected)

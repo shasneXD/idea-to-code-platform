@@ -1,18 +1,20 @@
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import Command
+
 from app import main
 from app.services.coding_workspace import CodingWorkspace
 from app.services.frontend_scaffold import bootstrap_frontend
 from app.services.verification import AcceptanceReviewer, VerificationRunner
 from app.workflow.graph import build_graph
-from fastapi.testclient import TestClient
-from langgraph.checkpoint.memory import MemorySaver
-from langgraph.types import Command
 
 
 def test_verification_blocks_when_workspace_has_no_test_or_build_commands(tmp_path: Path) -> None:
@@ -248,11 +250,12 @@ def test_verification_api_starts_and_bounds_retries(monkeypatch) -> None:
         def get_state(self, _config):
             return SimpleNamespace(values=state.copy(), next=())
 
-        def update_state(self, _config, values):
+        def update_state(self, _config, values, *, as_node):
+            assert as_node == "queue_verification"
             state.update(values)
 
         def invoke(self, command, config):
-            assert command.goto == "verify_generated_code"
+            assert command is None
             assert config["configurable"]["thread_id"] == "verify-api-123"
             state.update({
                 "status": "completed",
@@ -278,3 +281,92 @@ def test_verification_api_starts_and_bounds_retries(monkeypatch) -> None:
     state["retry_counts"]["verification"] = 2
     capped = client.post("/api/runs/verify-api-123/verification/retry")
     assert capped.status_code == 409
+
+
+def test_existing_setup_can_verify_once_after_install_at_retry_limit(monkeypatch, tmp_path):
+    run_id = "completed-setup"
+    state = {
+        "run_id": run_id, "status": "completed", "current_stage": "verification",
+        "frontend_setup_path": str(tmp_path), "retry_counts": {"verification": 2},
+        "verification_results": {"status": "failed"},
+        "test_results": {"checks": [{"name": "Test/build setup", "status": "blocked"}]},
+    }
+    client = TestClient(main.app)
+    base = f"/api/runs/{run_id}"
+
+    class FakeGraph:
+        def get_state(self, _config):
+            return SimpleNamespace(values=state.copy(), next=())
+
+        def update_state(self, _config, values, *, as_node):
+            assert as_node == "queue_verification"
+            state.update(values)
+
+        def invoke(self, command, config):
+            assert command is None
+            main.verification_activity.report(run_id, "Running frontend Node test")
+            assert client.get(f"{base}/verification/activity").json()["step"] == "Running frontend Node test"
+            assert client.post(f"{base}/verification/retry").status_code == 409
+            state.update(status="completed", verification_results={"status": "failed"})
+
+    monkeypatch.setattr(main, "graph", FakeGraph())
+    assert client.get(base).json()["verification_after_setup"]
+    assert "npm install" in client.post(f"{base}/verification/retry").json()["detail"]
+    assert state["retry_counts"] == {"verification": 2}
+    (tmp_path / "node_modules").mkdir()
+    finished = client.post(f"{base}/verification/retry").json()
+    assert not finished["verification_after_setup"]
+    assert finished["verification_activity"] is None
+    assert client.post(f"{base}/verification/retry").status_code == 409
+
+
+def test_review_matches_jira_page_and_uses_executed_test_status(monkeypatch):
+    from app.services import verification
+
+    criteria = ["Relevant loading states", "Tests pass in the project test suite."]
+    task = {"jira_task_key": "SCRUM-50", "summary": "Implement Wishlist page behavior",
+            "story_summary": "Wishlist", "acceptance_criteria": criteria}
+    wrong_page = "frontend/src/pages/Home.tsx"
+
+    def parse(**args):
+        payload = json.loads(args["input"][1]["content"])
+        assert payload["tasks"][0]["summary"] == task["summary"]
+        assert payload["design"]["pages"] and payload["checks"][0]["exit_code"] == 1
+        assessments = [
+            verification.CriterionAssessment(jira_task_key="SCRUM-50", criterion=c,
+                                            status="met", evidence_paths=[wrong_page], explanation="Home")
+            for c in criteria
+        ]
+        return SimpleNamespace(output_parsed=verification.AcceptanceReview(assessments=assessments))
+
+    monkeypatch.setattr("openai.OpenAI", lambda **_: SimpleNamespace(responses=SimpleNamespace(parse=parse)))
+    monkeypatch.setattr(verification.settings, "openai_api_key", "test")
+    result = AcceptanceReviewer().review(
+        tasks=[task], files=[{"path": wrong_page}, {"path": "frontend/src/pages/Wishlist.tsx"}],
+        design={"pages": ["Wishlist"]},
+        checks=[{"name": "frontend Node test", "kind": "test", "status": "failed", "exit_code": 1}],
+    )
+    assert [a["status"] for a in result["assessments"]] == ["unclear", "not_met"]
+
+
+def test_verify_after_scaffold_resumes_only_verification_from_sqlite(monkeypatch, tmp_path):
+    """A restored terminal checkpoint must schedule exactly one node for the retest."""
+    run_id = "sqlite-scaffolded"
+    monkeypatch.setattr(main.settings, "checkpoint_backend", "sqlite")
+    monkeypatch.setattr(main.settings, "checkpoint_sqlite_path", str(tmp_path / "db" / "runs.sqlite"))
+    monkeypatch.setattr(main.settings, "coding_workspace_root", str(tmp_path / "workspaces"))
+    monkeypatch.setattr(main.settings, "openai_api_key", None)
+    frontend = CodingWorkspace(run_id).path / "frontend"
+    (frontend / "node_modules").mkdir(parents=True)
+    with TestClient(main.app) as client:
+        main.graph.update_state(main._thread_config(run_id), {
+            "run_id": run_id, "status": "completed", "current_stage": "verification",
+            "coding_task_index": 1, "coding_tasks": [{"jira_task_key": "SCRUM-50"}],
+            "verification_results": {"status": "failed"}, "frontend_setup_path": str(frontend),
+            "test_results": {"checks": [{"name": "Test/build setup", "status": "blocked"}]},
+        }, as_node="verify_generated_code")
+        result = client.post(f"/api/runs/{run_id}/verification/retry").json()
+        assert "completed_at" in result["verification_results"]
+        assert result["status"] == "completed" and result["next_nodes"] == []
+        assert result["current_stage"] == "verification" and result.get("errors", []) == []
+        assert result["coding_task_index"] == 1

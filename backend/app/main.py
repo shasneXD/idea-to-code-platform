@@ -17,6 +17,7 @@ from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import settings
+from app.services import verification_activity
 from app.services.coding_workspace import CodingWorkspace, WorkspaceError
 from app.services.frontend_scaffold import bootstrap_frontend
 from app.workflow.graph import build_graph
@@ -181,6 +182,8 @@ def _run_response(run_id: str) -> dict:
     return {
         **snapshot.values,
         "next_nodes": list(snapshot.next),
+        "verification_activity": verification_activity.current(run_id),
+        "verification_after_setup": _awaiting_setup_review(snapshot.values),
         "pending_action": pending_action,
         "integrations": {"jira_configured": settings.jira_configured, "jira_project_key": settings.jira_project_key},
     }
@@ -560,7 +563,27 @@ def recover_coding_task(run_id: str, request: CodingRecoveryRequest) -> dict:
     return _run_response(run_id)
 
 
+def _awaiting_setup_review(state: dict) -> bool:
+    # Older checkpoints recorded the setup path while retaining the pre-setup report.
+    checks = state.get("test_results", {}).get("checks", [])
+    missing_setup = any(
+        check.get("name") == "Test/build setup" and check.get("status") == "blocked"
+        for check in checks
+    )
+    return bool(state.get("frontend_setup_path") and missing_setup
+                and not state.get("retry_counts", {}).get("verified_after_setup"))
+
+
 def _run_verification(run_id: str, *, retry: bool) -> dict:
+    try:
+        with verification_activity.track(run_id):
+            _execute_verification(run_id, retry=retry)
+    except verification_activity.VerificationBusy as exc:
+        raise HTTPException(409, "Verification is already running for this run") from exc
+    return _run_response(run_id)
+
+
+def _execute_verification(run_id: str, *, retry: bool) -> None:
     config = _thread_config(run_id)
     snapshot = graph.get_state(config)
     if not snapshot.values:
@@ -572,13 +595,16 @@ def _run_verification(run_id: str, *, retry: bool) -> dict:
 
     verification = snapshot.values.get("verification_results")
     retry_counts = snapshot.values.get("retry_counts", {})
+    after_setup = retry and _awaiting_setup_review(snapshot.values)
     if retry:
         if not verification:
             raise HTTPException(status_code=409, detail="Verification has not been run yet")
         if verification.get("status") == "passed":
             raise HTTPException(status_code=409, detail="Verification already passed")
         retries = retry_counts.get("verification", 0)
-        if retries >= 2:
+        if after_setup and not (Path(snapshot.values["frontend_setup_path"]) / "node_modules").is_dir():
+            raise HTTPException(409, "Run npm install in the generated frontend folder, then run verification.")
+        if retries >= 2 and not after_setup:
             raise HTTPException(status_code=409, detail="Verification retry limit reached; review failures and workspace manually")
     else:
         if (
@@ -591,12 +617,19 @@ def _run_verification(run_id: str, *, retry: bool) -> dict:
             raise HTTPException(status_code=409, detail="Verification already exists; use the retry action if it needs another run")
         retries = 0
 
+    counts = dict(retry_counts)
+    counts["verification"] = retries
+    if after_setup:
+        counts["verified_after_setup"] = 1
+    elif retry:
+        counts["verification"] += 1
+
     graph.update_state(
         config,
         {
             "current_stage": "verification",
             "status": "running",
-            "retry_counts": {**retry_counts, "verification": retries + 1 if retry else 0},
+            "retry_counts": counts,
             "events": [
                 {
                     "timestamp": datetime.now(UTC).isoformat(),
@@ -606,9 +639,10 @@ def _run_verification(run_id: str, *, retry: bool) -> dict:
                 }
             ],
         },
+        as_node="queue_verification",
     )
     try:
-        graph.invoke(Command(goto="verify_generated_code"), config=config)
+        graph.invoke(None, config=config)
     except Exception:
         logger.exception("verification_execution_failed", extra={"run_id": run_id, "retry": retry})
         _record_workflow_failure(
@@ -616,7 +650,12 @@ def _run_verification(run_id: str, *, retry: bool) -> dict:
             "VERIFICATION_FAILED",
             "Verification could not complete. Review the backend log; generated files are preserved.",
         )
-    return _run_response(run_id)
+    verification_activity.report(run_id, "Finished verification request")
+
+
+@app.get("/api/runs/{run_id}/verification/activity")
+def get_verification_activity(run_id: str) -> dict:
+    return {"step": verification_activity.current(run_id)}
 
 
 @app.post("/api/runs/{run_id}/verification/start")

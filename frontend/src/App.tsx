@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 const stages = ['Requirements', 'Design', 'Jira plan', 'Code', 'Review', 'Deploy']
 const apiBase = import.meta.env.VITE_API_URL ?? 'http://localhost:8000'
@@ -73,6 +73,8 @@ type Run = {
   test_results?: { status: string; checks: VerificationCheck[] }
   acceptance_criteria_results?: AcceptanceAssessment[]
   verification_results?: { status: string; criteria_review_status?: string; criteria_review_reason?: string; frontend_bootstrap_available?: boolean }
+  verification_activity?: string | null
+  verification_after_setup?: boolean
   frontend_setup_path?: string
   coding_workspace_path?: string
   coding_results?: {
@@ -108,7 +110,35 @@ export default function App() {
   const [run, setRun] = useState<Run | null>(null)
   const [answers, setAnswers] = useState<Record<string, string>>({})
   const [feedback, setFeedback] = useState('')
-  const [busy, setBusy] = useState(false)
+  const [submitting, setBusy] = useState(false)
+  const verificationPanel = useRef<HTMLElement>(null)
+  const [verificationAction, setVerificationAction] = useState<'verify' | 'setup' | null>(null)
+  const [step, setStep] = useState<string | null>(null)
+  const busy = submitting || Boolean(run?.verification_activity)
+  const verifying = verificationAction === 'verify' || Boolean(run?.verification_activity)
+  const runId = run?.run_id
+  const restoredActivity = Boolean(run?.verification_activity)
+  useEffect(() => {
+    if (!verifying || !runId) return
+    let active = true
+    let timer: number
+    async function poll() {
+      try {
+        const activity = await request<{step: string | null}>(`/api/runs/${runId}/verification/activity`)
+        if (!active) return
+        setStep(activity.step)
+        if (restoredActivity && !activity.step && verificationAction !== 'verify') {
+          const updated = await request<Run>(`/api/runs/${runId}`)
+          if (active) setRun(updated)
+        }
+      } catch {
+        if (active) setStep('Waiting for a status update from the backend')
+      }
+      if (active) timer = window.setTimeout(poll, 1500)
+    }
+    void poll()
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [runId, verifying, restoredActivity, verificationAction])
   const [error, setError] = useState('')
 
   useEffect(() => {
@@ -289,6 +319,8 @@ export default function App() {
 
   async function runVerification(retry = false) {
     if (!run) return
+    setVerificationAction('verify')
+    setStep(null)
     setBusy(true)
     setError('')
     try {
@@ -296,19 +328,26 @@ export default function App() {
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not run verification')
     } finally {
+      setVerificationAction(null)
+      setStep(null)
       setBusy(false)
     }
   }
 
   async function createFrontendScaffold() {
     if (!run) return
+    setVerificationAction('setup')
+    setStep(null)
     setBusy(true)
     setError('')
     try {
       setRun(await request<Run>(`/api/runs/${run.run_id}/verification/frontend-scaffold`, { method: 'POST' }))
+      window.requestAnimationFrame(() => verificationPanel.current?.scrollIntoView({ block: 'start' }))
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not add the frontend project setup')
     } finally {
+      setVerificationAction(null)
+      setStep(null)
       setBusy(false)
     }
   }
@@ -352,7 +391,7 @@ export default function App() {
       <form className="idea-card" onSubmit={startRun}>
         <label htmlFor="idea">WHAT WOULD YOU LIKE TO CREATE?</label>
         <textarea id="idea" value={idea} onChange={event => setIdea(event.target.value)} minLength={8} maxLength={4000} placeholder="For example: Create a website for my flower shop, where customers can browse seasonal bouquets and place an order…" required />
-        <div className="form-footer"><span>Start with the rough idea. We’ll clarify the details together.</span><button disabled={busy || idea.trim().length < 8}>{busy ? 'Starting…' : <>Start building <span>↗</span></>}</button></div>
+        <div className="form-footer"><span>Start with the rough idea. We’ll clarify the details together.</span><button disabled={busy || idea.trim().length < 8}>{submitting && !verificationAction ? 'Starting…' : <>Start building <span>↗</span></>}</button></div>
       </form>
       <label className="restore-run">Have an approved run backup? Restore it here<input type="file" accept="application/json,.json" onChange={importBackup} disabled={busy} /></label>
       {error && <p className="error" role="alert">{error}</p>}
@@ -473,14 +512,22 @@ export default function App() {
           </>}
         </section>}
 
+        {verifying && <p role="status" className="completion-note">{step || run.verification_activity || 'Requesting verification…'}</p>}
         {run.status === 'completed' && run.current_stage === 'coding' && <section className="review-panel">
           <div className="eyebrow">MILESTONE 6 · TEST AND REVIEW</div>
           <h3>Coding is complete. Verify the saved workspace.</h3>
           <p>This runs the project’s configured tests, lint, type-check and build scripts, then reviews implementation evidence against the Jira task criteria. It does not regenerate code. Project scripts execute under the backend account; review the generated project first. If an OpenAI API key is configured, criteria review may use API credits.</p>
-          <button className="action-button" disabled={busy} onClick={() => runVerification()}>{busy ? 'Running checks…' : 'Run tests and review'}</button>
+          <button className="action-button" disabled={busy} onClick={() => runVerification()}>{verifying ? 'Running checks…' : 'Run tests and review'}</button>
         </section>}
-        {run.verification_results && <section className="review-panel verification-panel">
-          <div className="eyebrow">VERIFICATION · {run.verification_results.status.replaceAll('_', ' ')}</div>
+        {run.verification_results && <section ref={verificationPanel} className="review-panel verification-panel">
+          <div className="eyebrow">{run.verification_after_setup || verifying ? 'PREVIOUS VERIFICATION' : 'VERIFICATION'} · {run.verification_results.status.replaceAll('_', ' ')}</div>
+          {run.verification_after_setup && !verifying && <div role="status" className="requirement-list">
+            <strong>Frontend setup is ready</strong>
+            <p>The report below predates setup. Install the dependencies in a second terminal, then select “Verify frontend setup”.</p>
+            <pre>{`cd '${run.frontend_setup_path?.replaceAll("'", "'\\''")}'
+npm install`}</pre>
+          </div>}
+          {run.verification_after_setup && <button className="action-button" disabled={busy} onClick={() => runVerification(true)}>{verifying ? (step || 'Running checks…') : 'Verify frontend setup'}</button>}
           <h3>Test and build checks</h3>
           {run.test_results?.checks.map((check, index) => <details className="requirement-list verification-check" key={`${check.name}-${index}`}>
             <summary><strong>{check.name}</strong><span className={`verification-status ${check.status}`}>{check.status}</span><small>{check.summary}</small></summary>
@@ -496,11 +543,9 @@ export default function App() {
           {run.verification_results.status !== 'passed' && run.current_stage === 'verification' && !run.frontend_setup_path && (run.verification_results.frontend_bootstrap_available || run.test_results?.checks.some(check => check.kind === 'setup' && check.status === 'blocked')) && <div className="requirement-list">
             <strong>Missing frontend project setup?</strong>
             <p>If the report says no test/build command was found, add the standard React/Vite shell to this saved workspace. It creates only missing setup files and preserves the generated pages.</p>
-            <button className="secondary-button" disabled={busy} onClick={createFrontendScaffold}>{busy ? 'Adding setup…' : 'Add frontend project setup'}</button>
-            {run.frontend_setup_path && <p>Then install the generated project’s dependencies:</p>}
-            {run.frontend_setup_path && <pre>{`cd "${run.frontend_setup_path}"\nnpm install`}</pre>}
+            <button className="secondary-button" disabled={busy} onClick={createFrontendScaffold}>{verificationAction === 'setup' ? 'Adding setup…' : 'Add frontend project setup'}</button>
           </div>}
-          {run.verification_results.status !== 'passed' && (run.retry_counts?.verification ?? 0) < 2 && <button className="secondary-button retry-button" disabled={busy} onClick={() => runVerification(true)}>{busy ? 'Retrying checks…' : 'Rerun checks after reviewing'}</button>}
+          {run.verification_results.status !== 'passed' && !run.verification_after_setup && (run.retry_counts?.verification ?? 0) < 2 && <button className="secondary-button retry-button" disabled={busy} onClick={() => runVerification(true)}>{verifying ? (step || 'Running checks…') : 'Rerun checks after reviewing'}</button>}
           {run.verification_results.status === 'passed' && <p className="completion-note">Tests passed and acceptance criteria are supported by the reviewed evidence.</p>}
         </section>}
         {run.status === 'completed' && !run.jira_issue_map && <p className="completion-note">Design approved. This run is ready for Jira planning.</p>}
