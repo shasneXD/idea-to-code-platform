@@ -1,0 +1,285 @@
+diff --git a/woocommerce/archive-product.php b/woocommerce/archive-product.php
+index f5cfc34fe0f5cc05f1cc5fa1855d9311cb9325c5..0611a8c4451ad1fecff77ca027a59918939905f6 100644
+--- a/woocommerce/archive-product.php
++++ b/woocommerce/archive-product.php
+@@ -11,6 +11,7 @@
+ defined( 'ABSPATH' ) || exit;
+ 
+ get_header( 'shop' );
++$shop_url = wc_get_page_permalink( 'shop' );
+ ?>
+ 
+ <div class="wrapper shop-archive-wrapper">
+@@ -25,8 +26,15 @@ get_header( 'shop' );
+         <aside class="shop-filters" style="flex: 1 1 220px; max-width: 300px; background: #FFF8F0; padding: 1rem; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.1);">
+             <h2 style="color: #4B2E2B; font-weight: 700; font-size: 1.5rem; margin-bottom: 1rem;">Filters</h2>
+ 
+-            <form id="candle-shop-filters-form" method="GET" action="<?php echo esc_url( wc_get_page_permalink( 'shop' ) ); ?>">
++            <form id="candle-shop-filters-form" method="GET" action="<?php echo esc_url( $shop_url ); ?>">
+                 <?php
++                $route_args = array();
++                wp_parse_str( (string) wp_parse_url( $shop_url, PHP_URL_QUERY ), $route_args );
++                foreach ( $route_args as $name => $value ) {
++                    if ( is_string( $value ) ) {
++                        printf( '<input type="hidden" name="%s" value="%s">', esc_attr( $name ), esc_attr( $value ) );
++                    }
++                }
+                 // Retrieve terms for attributes
+                 $scent_terms = get_terms( array(
+                     'taxonomy' => 'pa_scent',
+@@ -44,9 +52,9 @@ get_header( 'shop' );
+                 ) );
+ 
+                 // Get current filter selections
+-                $current_scent = isset($_GET['filter_scent']) ? sanitize_text_field($_GET['filter_scent']) : '';
+-                $current_size = isset($_GET['filter_size']) ? sanitize_text_field($_GET['filter_size']) : '';
+-                $current_collection = isset($_GET['filter_collection']) ? sanitize_text_field($_GET['filter_collection']) : '';
++                $current_scent = isset( $_GET['filter_scent'] ) && is_string( $_GET['filter_scent'] ) ? sanitize_title( wp_unslash( $_GET['filter_scent'] ) ) : '';
++                $current_size = isset( $_GET['filter_size'] ) && is_string( $_GET['filter_size'] ) ? sanitize_title( wp_unslash( $_GET['filter_size'] ) ) : '';
++                $current_collection = isset( $_GET['filter_collection'] ) && is_string( $_GET['filter_collection'] ) ? sanitize_title( wp_unslash( $_GET['filter_collection'] ) ) : '';
+                 ?>
+ 
+                 <!-- Scent filter -->
+@@ -54,7 +62,7 @@ get_header( 'shop' );
+                     <label for="filter_scent" style="font-weight: 600; color: #4B2E2B;">Scent</label>
+                     <select id="filter_scent" name="filter_scent" style="width: 100%; padding: 0.5em; border: 1px solid #ccc; border-radius: 4px;">
+                         <option value="">All Scents</option>
+-                        <?php foreach ( $scent_terms as $term ) : ?>
++                        <?php foreach ( is_wp_error( $scent_terms ) ? array() : $scent_terms as $term ) : ?>
+                             <option value="<?php echo esc_attr( $term->slug ); ?>" <?php selected( $current_scent, $term->slug ); ?>><?php echo esc_html( $term->name ); ?></option>
+                         <?php endforeach; ?>
+                     </select>
+@@ -65,7 +73,7 @@ get_header( 'shop' );
+                     <label for="filter_size" style="font-weight: 600; color: #4B2E2B;">Size</label>
+                     <select id="filter_size" name="filter_size" style="width: 100%; padding: 0.5em; border: 1px solid #ccc; border-radius: 4px;">
+                         <option value="">All Sizes</option>
+-                        <?php foreach ( $size_terms as $term ) : ?>
++                        <?php foreach ( is_wp_error( $size_terms ) ? array() : $size_terms as $term ) : ?>
+                             <option value="<?php echo esc_attr( $term->slug ); ?>" <?php selected( $current_size, $term->slug ); ?>><?php echo esc_html( $term->name ); ?></option>
+                         <?php endforeach; ?>
+                     </select>
+@@ -76,23 +84,24 @@ get_header( 'shop' );
+                     <label for="filter_collection" style="font-weight: 600; color: #4B2E2B;">Collection</label>
+                     <select id="filter_collection" name="filter_collection" style="width: 100%; padding: 0.5em; border: 1px solid #ccc; border-radius: 4px;">
+                         <option value="">All Collections</option>
+-                        <?php foreach ( $collection_terms as $term ) : ?>
++                        <?php foreach ( is_wp_error( $collection_terms ) ? array() : $collection_terms as $term ) : ?>
+                             <option value="<?php echo esc_attr( $term->slug ); ?>" <?php selected( $current_collection, $term->slug ); ?>><?php echo esc_html( $term->name ); ?></option>
+                         <?php endforeach; ?>
+                     </select>
+                 </div>
+ 
+                 <button type="submit" class="button" style="margin-top: 1rem; width: 100%;">Apply Filters</button>
+-                <a href="<?php echo esc_url( wc_get_page_permalink( 'shop' ) ); ?>" style="display: inline-block; margin-top: 0.5rem; color: #D05B41; font-weight: 600; text-decoration: underline; cursor: pointer;">Reset Filters</a>
++                <a data-reset-filters href="<?php echo esc_url( $shop_url ); ?>" style="display: inline-block; margin-top: 0.5rem; color: #D05B41; font-weight: 600; text-decoration: underline; cursor: pointer;">Reset Filters</a>
+             </form>
+         </aside>
+ 
+         <!-- Product Grid -->
+-        <main class="shop-products" style="flex: 3 1 600px; display: grid; gap: 1.5rem; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));">
++        <main id="candle-shop-results" tabindex="-1" class="shop-products" style="flex: 3 1 600px; display: grid; gap: 1.5rem; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));">
+ 
+             <?php
+             // Build tax_query for filtering
+-            $tax_query = array( 'relation' => 'AND' );
++            $tax_query = WC()->query->get_tax_query();
++            $tax_query['relation'] = 'AND';
+ 
+             if ( $current_scent ) {
+                 $tax_query[] = array(
+@@ -127,6 +136,7 @@ get_header( 'shop' );
+                 'posts_per_page' => 12,
+                 'paged'          => $paged,
+                 'tax_query'      => $tax_query,
++                'meta_query'     => WC()->query->get_meta_query(),
+                 'post_status'    => 'publish',
+             );
+ 
+@@ -175,7 +185,7 @@ get_header( 'shop' );
+                                 <?php the_title(); ?>
+                             </h3>
+                             <p style="margin: 0 0 0.5rem; font-weight: 700; color: #D05B41; font-size: 1rem;">
+-                                <?php echo $product->get_price_html(); ?>
++                                <?php echo wp_kses_post( $product->get_price_html() ); ?>
+                             </p>
+                         </a>
+                         <div style="margin-top: auto;">
+@@ -194,7 +204,7 @@ get_header( 'shop' );
+                 // Pagination
+                 echo '<div class="woocommerce-pagination" style="grid-column: 1 / -1; margin-top: 2rem; text-align: center;">';
+                 echo paginate_links( array(
+-                    'base'      => esc_url_raw( str_replace( 999999999, '%#%', esc_url( get_pagenum_link( 999999999, false ) ) ) ),
++                    'base'      => str_replace( '999999999', '%#%', get_pagenum_link( 999999999, false ) ),
+                     'format'    => '?paged=%#%',
+                     'current'   => max( 1, $paged ),
+                     'total'     => $loop->max_num_pages,
+@@ -218,6 +228,74 @@ get_header( 'shop' );
+ 
+ </div>
+ 
++<p id="candle-shop-filter-status" class="screen-reader-text" role="status"></p>
++<script>
++(() => {
++    const form = document.getElementById('candle-shop-filters-form');
++    const grid = document.getElementById('candle-shop-results');
++    const status = document.getElementById('candle-shop-filter-status');
++    if (!form || !grid || !window.fetch || !window.AbortController) return;
++
++    let pending;
++    async function load(url, pushHistory, focusGrid = false) {
++        if (pending) pending.abort();
++        const request = new AbortController();
++        pending = request;
++        grid.setAttribute('aria-busy', 'true');
++        status.textContent = <?php echo wp_json_encode( __( 'Loading products…', 'candle-shop-theme' ), JSON_HEX_TAG ); ?>;
++        try {
++            const response = await fetch(url, {signal: request.signal, credentials: 'same-origin'});
++            if (!response.ok || new URL(response.url).origin !== location.origin) throw new Error();
++            const page = new DOMParser().parseFromString(await response.text(), 'text/html');
++            const results = page.getElementById(grid.id);
++            const filters = page.getElementById(form.id);
++            if (!results || !filters) throw new Error();
++            if (pending !== request) return;
++            grid.replaceChildren(...results.childNodes);
++            for (const control of form.querySelectorAll('select[name]')) {
++                control.value = filters.elements.namedItem(control.name).value;
++            }
++            if (pushHistory && url.href !== location.href) history.pushState(null, '', url);
++            status.textContent = <?php echo wp_json_encode( __( 'Product results updated.', 'candle-shop-theme' ), JSON_HEX_TAG ); ?>;
++            if (focusGrid) grid.focus();
++        } catch (error) {
++            if (pending === request && !request.signal.aborted) location.assign(url.href);
++        } finally {
++            if (pending === request) {
++                grid.removeAttribute('aria-busy');
++                pending = null;
++            }
++        }
++    }
++
++    function applyFilters() {
++        const url = new URL(form.action);
++        for (const [key, value] of new FormData(form)) {
++            if (value) url.searchParams.set(key, value);
++            else url.searchParams.delete(key);
++        }
++        load(url, true);
++    }
++    form.addEventListener('change', event => {
++        if (event.target.matches('select')) applyFilters();
++    });
++    form.addEventListener('submit', event => {
++        event.preventDefault();
++        applyFilters();
++    });
++    const archive = form.closest('.shop-archive-wrapper');
++    archive.addEventListener('click', event => {
++        const link = event.target.closest('a[data-reset-filters], .woocommerce-pagination a');
++        if (!link || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
++        const url = new URL(link.href);
++        if (url.origin !== location.origin) return;
++        event.preventDefault();
++        load(url, true, grid.contains(link));
++    });
++    window.addEventListener('popstate', () => load(new URL(location.href), false));
++})();
++</script>
++
+ <?php
+ get_footer( 'shop' );
+ ?>
+diff --git a/woocommerce/single-product.php b/woocommerce/single-product.php
+index 96845149c7f28179c4cac4b87ad138144e771aaf..40e454ceb2a12a9f8691b463f7642b50f5df686f 100644
+--- a/woocommerce/single-product.php
++++ b/woocommerce/single-product.php
+@@ -13,19 +13,23 @@ defined( 'ABSPATH' ) || exit;
+ 
+ get_header( 'shop' );
+ 
+-global $product;
+-
+-if ( empty( $product ) || ! $product->is_visible() ) {
+-    echo '<p>' . esc_html__( 'Product not found or not visible.', 'candle-shop-theme' ) . '</p>';
+-    get_footer( 'shop' );
+-    exit;
+-}
+-
+ ?>
+ 
+ <div class="wrapper single-product-wrapper" style="max-width: 900px; margin: 2rem auto;">
+ 
+-    <?php while ( have_posts() ) : the_post(); ?>
++    <?php while ( have_posts() ) : the_post();
++        global $product;
++        $product = wc_get_product( get_the_ID() );
++        if ( ! $product || ! $product->is_visible() ) {
++            echo '<p>' . esc_html__( 'Product not found or not visible.', 'candle-shop-theme' ) . '</p>';
++            continue;
++        }
++        if ( post_password_required() ) {
++            echo get_the_password_form();
++            continue;
++        }
++        do_action( 'woocommerce_before_single_product' );
++    ?>
+ 
+     <div id="product-<?php the_ID(); ?>" <?php wc_product_class( '', $product ); ?> style="display: flex; flex-wrap: wrap; gap: 2rem;">
+ 
+@@ -35,7 +39,7 @@ if ( empty( $product ) || ! $product->is_visible() ) {
+              * Use the overridden product-image.php template for dual photos
+              * located in woocommerce/single-product/product-image.php
+              */
+-            wc_get_template_part( 'single-product/product', 'image' );
++            woocommerce_show_product_images();
+             ?>
+         </div>
+ 
+@@ -79,34 +83,18 @@ if ( empty( $product ) || ! $product->is_visible() ) {
+                 echo '<p style="color: #a04632; font-weight: 700; margin-bottom: 0.5rem;">' . esc_html__( 'Out of stock', 'candle-shop-theme' ) . '</p>';
+             }
+ 
+-            // Quantity and Add to Cart form
+-            if ( $product->is_purchasable() && $product->is_in_stock() ) {
+-                woocommerce_quantity_input( array(
+-                    'min_value'   => 1,
+-                    'max_value'   => $product->get_max_purchase_quantity(),
+-                    'input_value' => 1,
+-                ) );
++            if ( $product->is_in_stock() && $product->is_purchasable() ) {
++                woocommerce_template_single_add_to_cart();
++            } elseif ( ! $product->is_in_stock() ) {
++                ?>
++                <button type="button" class="button" disabled><?php esc_html_e( 'Sold Out', 'candle-shop-theme' ); ?></button>
++                <?php
+             }
+-
+-            // Display Add to Cart button; disabled if out of stock
+             ?>
+-            <form class="cart" action="<?php echo esc_url( apply_filters( 'woocommerce_add_to_cart_form_action', $product->get_permalink() ) ); ?>" method="post" enctype='multipart/form-data'>
+-                <?php
+-                /**
+-                 * For variable products, include required WooCommerce variable product form template parts
+-                 * to handle variation selection and add to cart with variation data.
+-                 *
+-                 * For simple products, basic quantity and add to cart is sufficient.
+-                 */
+-
+-                if ( $product->is_type( 'variable' ) ) {
+-                    // Output WooCommerce default variable product add to cart form
+-                    wc_get_template( 'single-product/add-to-cart/variable.php' );
+-                } else {
+-                    if ( $product->is_purchasable() && $product->is_in_stock() ) {
+-                        woocommerce_quantity_input( array(
+-                            'min_value'   => 1,
+-                            'max_value'   => $product->get_max_purchase_quantity(),
+-                            'input_value' => 1,
+-                        ) );
+-                        echo '<button type="submit" name="add-to-cart" value="' . esc_attr( $product->get_id() ) . '" class="single_add_to_cart_button button alt">
+\ No newline at end of file
++        </div>
++    </div>
++    <?php do_action( 'woocommerce_after_single_product' ); ?>
++    <?php endwhile; ?>
++</div>
++
++<?php get_footer( 'shop' ); ?>
