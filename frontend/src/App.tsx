@@ -50,7 +50,7 @@ type CodingTask = { jira_task_key: string; summary: string; status: string; impl
 type VerificationCheck = { name: string; kind: string; status: string; command?: string[] | null; duration_ms?: number; summary?: string; output?: string }
 type AcceptanceAssessment = { jira_task_key: string; criterion: string; status: string; evidence_paths: string[]; explanation: string }
 type PendingAction = {
-  kind: 'clarification' | 'requirements_approval' | 'design_approval' | 'jira_plan_approval' | 'architecture_approval'
+  kind: 'clarification' | 'requirements_approval' | 'retry_design' | 'design_approval' | 'jira_plan_approval' | 'architecture_approval'
   questions?: Clarification[]
 }
 type Run = {
@@ -143,7 +143,7 @@ export default function App() {
 
   useEffect(() => {
     let active = true
-    const runId = window.localStorage.getItem(LAST_RUN_KEY)
+    const runId = new URLSearchParams(window.location.search).get('run') || window.localStorage.getItem(LAST_RUN_KEY)
     if (runId) {
       request<Run>(`/api/runs/${encodeURIComponent(runId)}`)
         .then(savedRun => { if (active) setRun(savedRun) })
@@ -156,6 +156,9 @@ export default function App() {
     if (run) {
       window.localStorage.setItem(LAST_RUN_KEY, run.run_id)
       window.localStorage.setItem(LAST_IDEA_KEY, run.idea)
+      const url = new URL(window.location.href)
+      url.searchParams.set('run', run.run_id)
+      window.history.replaceState(null, '', url)
     }
   }, [run])
 
@@ -214,6 +217,19 @@ export default function App() {
       setAnswers(Object.fromEntries(updated.clarification_questions.map(question => [question.id, ''])))
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not update the requirements')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function retryDesign() {
+    if (!run || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      setRun(await request<Run>(`/api/runs/${run.run_id}/design/retry`, { method: 'POST' }))
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not retry design generation')
     } finally {
       setBusy(false)
     }
@@ -375,6 +391,7 @@ export default function App() {
 
   const needsClarification = run?.pending_action?.kind === 'clarification'
   const needsApproval = run?.pending_action?.kind === 'requirements_approval'
+  const lastError = run?.errors?.[run.errors.length - 1]
   const needsDesignApproval = run?.pending_action?.kind === 'design_approval'
   const needsJiraApproval = run?.pending_action?.kind === 'jira_plan_approval'
   const needsArchitectureApproval = run?.pending_action?.kind === 'architecture_approval'
@@ -427,6 +444,14 @@ export default function App() {
           <p>Approval records your decision and completes this milestone. Downstream design and Jira work will use this approved draft.</p>
           <label className="question"><strong>Request changes</strong><small>Describe any edits before asking for another draft.</small><textarea value={feedback} onChange={event => setFeedback(event.target.value)} placeholder="Optional unless requesting changes" /></label>
           <div className="approval-actions"><button className="action-button" disabled={busy} onClick={() => decideRequirements('approved')}>Approve requirements</button><button className="secondary-button" disabled={busy || !feedback.trim()} onClick={() => decideRequirements('changes_requested')}>Request changes</button><button className="text-button" disabled={busy} onClick={() => decideRequirements('rejected')}>Reject draft</button></div>
+        </section>}
+
+        {run.pending_action?.kind === 'retry_design' && <section className="review-panel">
+          <h3>Design generation paused</h3>
+          <p>{lastError?.code === 'DESIGN_GENERATION_FAILED'
+            ? lastError.message
+            : 'Your requirements approval is saved. You can retry the design for this run.'}</p>
+          <button className="action-button" disabled={busy} onClick={retryDesign}>{busy ? 'Generating design…' : 'Retry design generation'}</button>
         </section>}
 
         {run.design_spec && <section className="design-panel">
@@ -550,7 +575,7 @@ npm install`}</pre>
         </section>}
         {run.status === 'completed' && !run.jira_issue_map && <p className="completion-note">Design approved. This run is ready for Jira planning.</p>}
         {run.status === 'failed' && run.next_nodes?.includes('create_jira_issues') && <button className="secondary-button retry-button" disabled={busy || !run.integrations?.jira_configured} onClick={retryJira}>{busy ? 'Retrying…' : 'Retry Jira creation'}</button>}
-        {run.status === 'failed' && <p className="error" role="alert">{run.errors?.[run.errors.length - 1]?.message ?? 'The workflow failed. Review its error details before continuing.'}</p>}
+        {run.status === 'failed' && run.pending_action?.kind !== 'retry_design' && <p className="error" role="alert">{lastError?.message ?? 'The workflow failed. Review its error details before continuing.'}</p>}
       </section>}
     </section>
     <footer>Human approval at every important step <span>·</span> Your work stays yours</footer>

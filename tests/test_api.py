@@ -1,9 +1,11 @@
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app import main
 from app.main import app, settings
+from app.services.design_generator import DesignSchemaError, LocalDesignGenerator
 
 
 def test_health_endpoint() -> None:
@@ -150,6 +152,61 @@ def test_api_checkpoint_survives_backend_restart(monkeypatch, tmp_path) -> None:
     assert restored.status_code == 200
     assert restored.json()["idea"] == "Create a website for my flower shop"
     assert restored.json()["pending_action"]["kind"] == "clarification"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_failed_design_resumes_saved_approval_after_restart(monkeypatch, tmp_path, legacy):
+    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "checkpoint_backend", "sqlite")
+    monkeypatch.setattr(settings, "checkpoint_sqlite_path", str(tmp_path / "runs.sqlite"))
+    attempts = []
+
+    def invalid_schema(self, **kwargs):
+        attempts.append(kwargs)
+        raise DesignSchemaError("OpenAI rejected the design response schema.")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(LocalDesignGenerator, "generate", invalid_schema)
+        if legacy:
+            def old_failure(run_id, _exc):
+                main._record_workflow_failure(run_id, "REQUIREMENTS_APPROVAL_FAILED", "The requirements decision could not be saved.")
+            failing.setattr(main, "_record_design_failure", old_failure)
+        with TestClient(app) as client:
+            run = client.post("/api/runs", json={"idea": "Create a candle shop"}).json()
+            url = f"/api/runs/{run['run_id']}"
+            assert client.post(url + "/design/retry").status_code == 409
+            answers = {q["id"]: "Not decided" for q in run["pending_action"]["questions"]}
+            reviewed = client.post(url + "/clarifications", json={"answers": answers}).json()
+            assert reviewed["pending_action"]["kind"] == "requirements_approval"
+            failed = client.post(url + "/requirements/approval", json={"decision": "approved"}).json()
+            assert failed["status"] == "failed"
+            assert failed["requirements_approved"] is True
+            assert failed["errors"][-1]["code"] == ("REQUIREMENTS_APPROVAL_FAILED" if legacy else "DESIGN_GENERATION_FAILED")
+            assert len(attempts) == 1
+            if not legacy:
+                with main._design_retry(run["run_id"]):
+                    assert client.post(url + "/design/retry").status_code == 409
+                for _ in range(2):
+                    failed = client.post(url + "/design/retry").json()
+                assert len(attempts) == 3
+                assert failed["pending_action"] is None
+                assert client.post(url + "/design/retry").status_code == 409
+                assert "Both design retries" in failed["errors"][-1]["message"]
+                return
+
+    with TestClient(app) as client:
+        saved = client.get(url).json()
+        assert saved["pending_action"] == {"kind": "retry_design"}
+        recovered = client.post(url + "/design/retry").json()
+        assert recovered["run_id"] == run["run_id"]
+        assert recovered["requirements"] == reviewed["requirements"]
+        assert recovered["clarification_answers"] == saved["clarification_answers"]
+        assert recovered["approval_requests"][:-1] == saved["approval_requests"]
+        assert recovered["approval_requests"][-1]["approval_type"] == "design"
+        assert recovered["pending_action"]["kind"] == "design_approval"
+        assert recovered["design_spec"]["design_system"]["colors"]
+        assert recovered["errors"] == []
+        assert client.post(url + "/design/retry").status_code == 409
 
 
 def test_clarification_rejects_missing_answers_and_wrong_stage() -> None:

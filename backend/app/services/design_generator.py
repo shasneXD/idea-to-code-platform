@@ -5,11 +5,16 @@ import logging
 from time import perf_counter
 from typing import Protocol
 
+from openai import BadRequestError
+from pydantic import BaseModel, Field
+
 from app.config import settings
 from app.workflow.design import (
     DesignSection,
     DesignSpec,
+    DesignSpecFields,
     DesignSystem,
+    DesignSystemFields,
     PageDesign,
     ResponsiveBehavior,
     UiState,
@@ -217,6 +222,36 @@ class LocalDesignGenerator:
         )
 
 
+class DesignToken(BaseModel):
+    name: str = Field(min_length=1)
+    value: str = Field(min_length=1)
+
+
+class ModelDesignSystem(DesignSystemFields):
+    colors: list[DesignToken] = Field(max_length=12)
+    typography: list[DesignToken] = Field(max_length=8)
+
+
+class ModelDesignSpec(DesignSpecFields):
+    """Use named entries for OpenAI's strict schema and maps in saved designs."""
+
+    design_system: ModelDesignSystem
+
+    def to_design_spec(self) -> DesignSpec:
+        data = self.model_dump()
+        for field in ("colors", "typography"):
+            entries = data["design_system"][field]
+            tokens = {entry["name"]: entry["value"] for entry in entries}
+            if len(tokens) != len(entries):
+                raise ValueError(f"Duplicate design token name in {field}")
+            data["design_system"][field] = tokens
+        return DesignSpec.model_validate(data)
+
+
+class DesignSchemaError(ValueError):
+    """A rejected request schema requires a code change before retrying."""
+
+
 class OpenAIDesignGenerator:
     def __init__(self) -> None:
         from openai import OpenAI
@@ -249,8 +284,13 @@ class OpenAIDesignGenerator:
                         ),
                     },
                 ],
-                text_format=DesignSpec,
+                text_format=ModelDesignSpec,
             )
+        except BadRequestError as exc:
+            logger.exception("design_model_call_failed", extra={"provider": "openai", "model": settings.openai_model})
+            if exc.code == "invalid_json_schema":
+                raise DesignSchemaError("OpenAI rejected the design response schema.") from exc
+            raise
         except Exception:
             logger.exception("design_model_call_failed", extra={"provider": "openai", "model": settings.openai_model})
             raise
@@ -268,7 +308,7 @@ class OpenAIDesignGenerator:
         )
         if response.output_parsed is None:
             raise ValueError("The design model returned no structured result")
-        return response.output_parsed
+        return response.output_parsed.to_design_spec()
 
 
 def get_design_generator() -> DesignGenerator:

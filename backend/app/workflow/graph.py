@@ -228,6 +228,12 @@ def build_graph(
             "design_spec": design.model_dump(mode="json"),
             "current_stage": "design",
             "status": "running",
+            "errors": [
+                error for error in state.get("errors", [])
+                if not (error.get("stage") == "design" and error["code"] in {
+                    "DESIGN_GENERATION_FAILED", "REQUIREMENTS_APPROVAL_FAILED", "DESIGN_APPROVAL_FAILED",
+                })
+            ],
             "events": [_event("design", "Prepared a structured design specification.")],
         }
 

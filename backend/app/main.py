@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import logging
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
 from typing import cast
 from uuid import uuid4
 
@@ -19,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.config import settings
 from app.services import verification_activity
 from app.services.coding_workspace import CodingWorkspace, WorkspaceError
+from app.services.design_generator import DesignSchemaError
 from app.services.frontend_scaffold import bootstrap_frontend
 from app.workflow.graph import build_graph
 from app.workflow.state import ApprovalRecord, WorkflowEvent, WorkflowState
@@ -144,12 +146,48 @@ def _thread_config(run_id: str) -> dict[str, dict[str, str]]:
     return {"configurable": {"thread_id": run_id}}
 
 
+_design_retries: set[str] = set()
+_design_retry_lock = Lock()
+
+
+@contextmanager
+def _design_retry(run_id: str):
+    with _design_retry_lock:
+        if run_id in _design_retries:
+            raise HTTPException(409, "A design retry is already in progress")
+        _design_retries.add(run_id)
+    try:
+        yield
+    finally:
+        with _design_retry_lock:
+            _design_retries.remove(run_id)
+
+
+def _failed_design_draft(state: WorkflowState) -> bool:
+    errors = state.get("errors", [])
+    if not (
+        state.get("status") == "failed" and state.get("current_stage") == "design"
+        and state.get("requirements_approved") and not state.get("design_approved") and errors
+    ):
+        return False
+    # Older versions reported a downstream model failure as a failed approval.
+    code = errors[-1]["code"]
+    return (
+        code == "DESIGN_GENERATION_FAILED"
+        or (code == "REQUIREMENTS_APPROVAL_FAILED" and not state.get("design_spec"))
+        or (code == "DESIGN_APPROVAL_FAILED" and state.get("design_approval_decision") == "changes_requested")
+    )
+
+
 def _run_response(run_id: str) -> dict:
     snapshot = graph.get_state(_thread_config(run_id))
     if not snapshot.values:
         raise HTTPException(status_code=404, detail="Run not found")
     pending_action = None
-    if "collect_clarification" in snapshot.next:
+    if _failed_design_draft(snapshot.values):
+        if snapshot.values.get("retry_counts", {}).get("design_generation", 0) < 2:
+            pending_action = {"kind": "retry_design"}
+    elif "collect_clarification" in snapshot.next:
         pending_action = {
             "kind": "clarification",
             "questions": snapshot.values.get("clarification_questions", []),
@@ -189,7 +227,7 @@ def _run_response(run_id: str) -> dict:
     }
 
 
-def _record_workflow_failure(run_id: str, code: str, message: str) -> None:
+def _record_workflow_failure(run_id: str, code: str, message: str, *, as_node: str | None = None) -> None:
     config = _thread_config(run_id)
     snapshot = graph.get_state(config)
     if not snapshot.values:
@@ -217,6 +255,7 @@ def _record_workflow_failure(run_id: str, code: str, message: str) -> None:
                 }
             ],
         },
+        as_node=as_node,
     )
 
 
@@ -316,6 +355,44 @@ def submit_clarifications(run_id: str, request: ClarificationAnswersRequest) -> 
     return _run_response(run_id)
 
 
+def _record_design_failure(run_id: str, exc: Exception) -> None:
+    message = (
+        "OpenAI rejected the design response schema."
+        if isinstance(exc, DesignSchemaError)
+        else "The design draft could not be generated. Check the backend log."
+    )
+    counts = graph.get_state(_thread_config(run_id)).values.get("retry_counts", {})
+    if counts.get("design_generation", 0) >= 2:
+        message += " Both design retries have been used. Review the backend log before continuing."
+    _record_workflow_failure(
+        run_id, "DESIGN_GENERATION_FAILED", f"Your requirements approval is saved. {message}",
+        as_node="mark_requirements_approved",
+    )
+
+
+@app.post("/api/runs/{run_id}/design/retry")
+def retry_design_generation(run_id: str) -> dict:
+    config = _thread_config(run_id)
+    with _design_retry(run_id):
+        snapshot = graph.get_state(config)
+        if not snapshot.values:
+            raise HTTPException(404, "Run not found")
+        if not _failed_design_draft(snapshot.values):
+            raise HTTPException(409, "This run has no failed design draft to retry")
+        counts = dict(snapshot.values.get("retry_counts", {}))
+        if counts.get("design_generation", 0) >= 2:
+            raise HTTPException(409, "Design retry limit reached. Review the backend log.")
+        counts["design_generation"] = counts.get("design_generation", 0) + 1
+        # Schedule only the draft, even if the legacy failure checkpoint lost its pending node.
+        graph.update_state(config, {"retry_counts": counts}, as_node="mark_requirements_approved")
+        try:
+            graph.invoke(None, config=config)
+        except Exception as exc:
+            logger.exception("design_generation_retry_failed", extra={"run_id": run_id})
+            _record_design_failure(run_id, exc)
+        return _run_response(run_id)
+
+
 @app.post("/api/runs/{run_id}/requirements/approval")
 def approve_requirements(run_id: str, request: RequirementsApprovalRequest) -> dict:
     config = _thread_config(run_id)
@@ -338,12 +415,16 @@ def approve_requirements(run_id: str, request: RequirementsApprovalRequest) -> d
             ),
             config=config,
         )
-    except Exception:  # noqa: BLE001 - convert provider/workflow failures into checkpointed run state
-        _record_workflow_failure(
-            run_id,
-            "REQUIREMENTS_APPROVAL_FAILED",
-            "The requirements decision could not be saved. Review the server logs and retry.",
-        )
+    except Exception as exc:
+        logger.exception("requirements_approval_workflow_failed", extra={"run_id": run_id})
+        if "draft_design" in graph.get_state(config).next:
+            _record_design_failure(run_id, exc)
+        else:
+            _record_workflow_failure(
+                run_id,
+                "REQUIREMENTS_APPROVAL_FAILED",
+                "The requirements decision could not be saved. Review the server logs and retry.",
+            )
         return _run_response(run_id)
     return _run_response(run_id)
 
@@ -370,12 +451,16 @@ def approve_design(run_id: str, request: RequirementsApprovalRequest) -> dict:
             ),
             config=config,
         )
-    except Exception:  # noqa: BLE001 - persist approval workflow failures for diagnosis
-        _record_workflow_failure(
-            run_id,
-            "DESIGN_APPROVAL_FAILED",
-            "The design decision could not be saved. Review the server logs and retry.",
-        )
+    except Exception as exc:
+        logger.exception("design_approval_workflow_failed", extra={"run_id": run_id})
+        if "draft_design" in graph.get_state(config).next:
+            _record_design_failure(run_id, exc)
+        else:
+            _record_workflow_failure(
+                run_id,
+                "DESIGN_APPROVAL_FAILED",
+                "The design decision could not be saved. Review the server logs and retry.",
+            )
         return _run_response(run_id)
     return _run_response(run_id)
 
