@@ -72,7 +72,7 @@ Large file contents and tool logs belong in object storage/workspace; state stor
 | `code_next_task` | Local Qdrant + FastEmbed vector retrieval; OpenAI Structured Outputs; deterministic path/secret/size validation | Retrieve relevant existing code from the task workspace, implement one Jira task, preserve previous work, and record sources/output metadata |
 | `finish_coding` | Deterministic | Mark task-by-task implementation complete and retain the run checkpoint |
 | `retry_coding_task` | Deterministic API resume | Retry only the current task, at most twice; preserve earlier task outputs |
-| `verify_generated_code` | Deterministic runner + optional OpenAI review | Run configured checks in the saved workspace, scan for likely secrets, and compare each Jira acceptance criterion against supplied source evidence |
+| `verify_generated_code` | Deterministic runner + optional OpenAI review | Discover nested project roots, run configured checks, scan for likely secrets, and compare each Jira acceptance criterion against supplied source evidence |
 | `verification/start` and `verification/retry` | Human-triggered API resume | Run or rerun checks without restarting earlier workflow nodes; cap reruns at two |
 | `github_publish` | Deterministic API node | Branch/commits/PR/checks; idempotent operation keys |
 | `approve_deploy` | Human interrupt | Explicit release approval |

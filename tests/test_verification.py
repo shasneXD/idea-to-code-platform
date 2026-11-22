@@ -49,6 +49,29 @@ def test_node_scripts_run_without_forwarding_credentials(tmp_path: Path, monkeyp
     assert {item["status"] for item in result["checks"] if item["kind"] != "security"} == {"passed"}
 
 
+def test_node_scripts_are_discovered_in_nested_frontend_project(tmp_path: Path, monkeypatch) -> None:
+    workspace = CodingWorkspace("verify-nested-123", tmp_path / "workspaces")
+    project = workspace.path / "frontend"
+    project.mkdir()
+    (project / "package.json").write_text('{"scripts":{"test":"vitest run","build":"vite build"}}', encoding="utf-8")
+    (project / "node_modules").mkdir()
+    called_cwds: list[Path] = []
+
+    def fake_run(command, **kwargs):
+        called_cwds.append(kwargs["cwd"])
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    result = VerificationRunner().run(workspace)
+
+    assert called_cwds == [project.resolve(), project.resolve()]
+    assert [item["name"] for item in result["checks"] if item["kind"] in {"test", "build"}] == [
+        "frontend Node test",
+        "frontend Node build",
+    ]
+    assert result["status"] == "passed"
+
+
 def test_secret_scan_reports_path_but_never_secret_value(tmp_path: Path) -> None:
     workspace = CodingWorkspace("verify-run-789", tmp_path / "workspaces")
     source = workspace.path / "src" / "config.ts"

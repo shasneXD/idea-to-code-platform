@@ -24,6 +24,7 @@ from app.services.coding_workspace import (
 logger = logging.getLogger(__name__)
 MAX_OUTPUT_CHARS = 5_000
 COMMAND_TIMEOUT_SECONDS = 120
+MAX_PROJECTS = 8
 
 
 def _check(
@@ -63,29 +64,37 @@ class VerificationRunner:
             "PYTHONDONTWRITEBYTECODE": "1",
             "PIP_DISABLE_PIP_VERSION_CHECK": "1",
         }
-        node_modules = root / "node_modules"
-        package_json = root / "package.json"
-        if package_json.is_file():
+        package_roots = self._find_project_roots(root, "package.json")
+        for project_root in package_roots:
+            package_json = project_root / "package.json"
             try:
                 package = json.loads(package_json.read_text(encoding="utf-8"))
                 scripts = package.get("scripts", {})
                 if not isinstance(scripts, dict):
                     scripts = {}
             except (OSError, json.JSONDecodeError) as exc:
-                checks.append(_check(name="package manifest", kind="setup", status="failed", summary=f"Could not parse package.json: {exc}"))
+                checks.append(_check(name=f"{self._project_name(root, project_root)} package manifest", kind="setup", status="failed", summary=f"Could not parse package.json: {exc}"))
                 scripts = {}
-            checks.extend(self._node_checks(root, scripts, node_modules.is_dir(), env))
+                package = {}
+            dependencies_installed = (project_root / "node_modules").is_dir() or not (
+                package.get("dependencies") or package.get("devDependencies")
+            )
+            checks.extend(self._node_checks(root, project_root, scripts, dependencies_installed, env))
 
-        pyproject = root / "pyproject.toml"
-        has_python_tests = any(root.glob("test_*.py")) or any(root.glob("tests/test_*.py"))
-        if pyproject.is_file() or has_python_tests:
+        pyproject_roots = self._find_project_roots(root, "pyproject.toml")
+        test_roots = self._python_test_roots(root)
+        python_roots = sorted(set(pyproject_roots + test_roots))
+        for project_root in python_roots:
+            pyproject = project_root / "pyproject.toml"
+            project_name = self._project_name(root, project_root)
+            has_python_tests = project_root in test_roots
             if has_python_tests:
                 if shutil.which(sys.executable) and self._module_available("pytest"):
-                    checks.append(self._run_command(root, "Python unit tests", "test", [sys.executable, "-m", "pytest", "-q"], env))
+                    checks.append(self._run_command(project_root, f"{project_name} Python unit tests", "test", [sys.executable, "-m", "pytest", "-q"], env))
                 else:
-                    checks.append(_check(name="Python unit tests", kind="test", status="blocked", summary="pytest is not installed in the backend interpreter."))
+                    checks.append(_check(name=f"{project_name} Python unit tests", kind="test", status="blocked", summary="pytest is not installed in the backend interpreter."))
             if pyproject.is_file() and self._module_available("ruff"):
-                checks.append(self._run_command(root, "Python lint", "lint", [sys.executable, "-m", "ruff", "check", "."], env))
+                checks.append(self._run_command(project_root, f"{project_name} Python lint", "lint", [sys.executable, "-m", "ruff", "check", "."], env))
 
         checks.append(self._scan_workspace(root))
         if not any(item["kind"] in {"test", "lint", "typecheck", "build"} and item["status"] != "skipped" for item in checks):
@@ -111,12 +120,14 @@ class VerificationRunner:
 
     def _node_checks(
         self,
-        root: Path,
+        workspace_root: Path,
+        project_root: Path,
         scripts: dict[str, Any],
         dependencies_installed: bool,
         env: dict[str, str],
     ) -> list[dict[str, Any]]:
         checks: list[dict[str, Any]] = []
+        project_name = self._project_name(workspace_root, project_root)
         if not scripts:
             return checks
         aliases = {
@@ -128,12 +139,47 @@ class VerificationRunner:
         for kind, names in aliases.items():
             script = next((name for name in names if isinstance(scripts.get(name), str)), None)
             if script is None:
-                checks.append(_check(name=f"Node {kind}", kind=kind, status="skipped", summary=f"No {kind} script is configured."))
+                checks.append(_check(name=f"{project_name} Node {kind}", kind=kind, status="skipped", summary=f"No {kind} script is configured."))
             elif not dependencies_installed:
-                checks.append(_check(name=f"Node {kind}", kind=kind, status="blocked", summary="node_modules is missing; install this workspace's dependencies before running its scripts."))
+                checks.append(_check(name=f"{project_name} Node {kind}", kind=kind, status="blocked", summary=f"node_modules is missing in {project_name}; install this project’s dependencies before running its scripts."))
             else:
-                checks.append(self._run_command(root, f"Node {kind}", kind, ["npm", "run", script], env))
+                checks.append(self._run_command(project_root, f"{project_name} Node {kind}", kind, ["npm", "run", script], env))
         return checks
+
+    @staticmethod
+    def _find_project_roots(root: Path, manifest: str) -> list[Path]:
+        found: list[Path] = []
+        for current, directories, files in os.walk(root, followlinks=False):
+            directories[:] = [name for name in directories if name not in EXCLUDED_DIRS and not name.startswith(".")]
+            current_path = Path(current)
+            if len(current_path.relative_to(root).parts) > 5:
+                directories.clear()
+                continue
+            if manifest in files:
+                found.append(current_path)
+                if len(found) >= MAX_PROJECTS:
+                    break
+        return found
+
+    @classmethod
+    def _python_test_roots(cls, root: Path) -> list[Path]:
+        found: set[Path] = set()
+        for current, directories, files in os.walk(root, followlinks=False):
+            directories[:] = [name for name in directories if name not in EXCLUDED_DIRS and not name.startswith(".")]
+            current_path = Path(current)
+            if len(current_path.relative_to(root).parts) > 5:
+                directories.clear()
+                continue
+            if any(name.startswith("test_") and name.endswith(".py") for name in files):
+                found.add(current_path)
+            if len(found) >= MAX_PROJECTS:
+                break
+        return sorted(found)
+
+    @staticmethod
+    def _project_name(workspace_root: Path, project_root: Path) -> str:
+        relative = project_root.relative_to(workspace_root)
+        return relative.as_posix() if relative.parts else "workspace root"
 
     @staticmethod
     def _run_command(
