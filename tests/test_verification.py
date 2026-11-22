@@ -371,8 +371,8 @@ def test_verify_after_scaffold_resumes_only_verification_from_sqlite(monkeypatch
         assert result["coding_task_index"] == 1
 
 
-@pytest.mark.parametrize("legacy_shop_failure", [False, True])
-def test_wordpress_verification_reuses_checkpoint_and_picks_theme_action(monkeypatch, tmp_path, legacy_shop_failure):
+@pytest.mark.parametrize("previous_check", ["missing", "bare_wordpress_failure", "shop_smoke_passed"])
+def test_wordpress_verification_reuses_checkpoint_and_picks_theme_action(monkeypatch, tmp_path, previous_check):
     import zipfile
 
     from app.services import wordpress
@@ -392,9 +392,12 @@ def test_wordpress_verification_reuses_checkpoint_and_picks_theme_action(monkeyp
     (theme / "linked.txt").symlink_to(tmp_path / "runs.sqlite")
     previous = {"kind": "setup", "status": "blocked", "name": "Test/build setup"}
     retries = {"verification": 2}
-    if legacy_shop_failure:
+    is_shop = previous_check != "missing"
+    if is_shop:
         (theme / "woocommerce").mkdir()
         previous = {"kind": "smoke", "status": "failed", "name": wordpress.CHECK_NAME, "command": ["wp-playground-cli"]}
+        if previous_check == "shop_smoke_passed":
+            previous.update(status="passed", woocommerce_version=wordpress.WOOCOMMERCE_VERSION)
         retries["wordpress_setup"] = 1
         plugin = tmp_path / "fixture-plugin.zip"
         plugin.write_bytes(b"test-only plugin fixture")
@@ -410,7 +413,8 @@ def test_wordpress_verification_reuses_checkpoint_and_picks_theme_action(monkeyp
         }, as_node="verify_generated_code")
         restored = client.get(base).json()
         assert restored["wordpress_setup"]["first_check"]
-        assert restored["wordpress_setup"]["dependency_recheck"] is legacy_shop_failure
+        assert restored["wordpress_setup"]["dependency_recheck"] == (previous_check == "bare_wordpress_failure")
+        assert restored["wordpress_setup"]["order_check_pending"] == (previous_check == "shop_smoke_passed")
         assert not restored["wordpress_setup"]["ready"]
         assert not restored["verification_results"]["frontend_bootstrap_available"]
         assert client.post(base + "/verification/frontend-scaffold").status_code == 409
@@ -426,10 +430,13 @@ def test_wordpress_verification_reuses_checkpoint_and_picks_theme_action(monkeyp
             assert not any("mount" in arg for arg in argv)
             assert "OPENAI_API_KEY" not in kwargs["env"]
             work = kwargs["cwd"]
-            spec = json.loads((work / "blueprint.json").read_text())
+            filename = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--blueprint="))
+            spec = json.loads((work / filename).read_text())
+            if filename == "commerce.json":
+                assert any(step.get("code") == wordpress.PHP_TEST_ORDER for step in spec["steps"])
             assert spec["features"]["networking"] is False
             installs = [s for s in spec["steps"] if s["step"] == "installPlugin"]
-            assert bool(installs) is legacy_shop_failure
+            assert bool(installs) is is_shop
             if installs:
                 assert installs[0]["options"]["activate"]
                 assert (work / installs[0]["pluginData"]["path"]).read_bytes() == plugin.read_bytes()
@@ -442,9 +449,10 @@ def test_wordpress_verification_reuses_checkpoint_and_picks_theme_action(monkeyp
         checked = client.post(base + "/verification/retry").json()
         check = next(c for c in checked["test_results"]["checks"] if c["name"] == wordpress.CHECK_NAME)
         assert check["status"] == "passed" and check["kind"] == "smoke"
-        if legacy_shop_failure:
+        if is_shop:
+            assert any(c["name"] == wordpress.COMMERCE_CHECK and c["status"] == "passed" for c in checked["test_results"]["checks"])
             assert check["woocommerce_version"] == wordpress.WOOCOMMERCE_VERSION
-            assert checked["retry_counts"]["woocommerce_setup"] == 1
+            assert checked["retry_counts"]["woocommerce_order_check" if previous_check == "shop_smoke_passed" else "woocommerce_setup"] == 1
         assert checked["test_results"]["status"] == "failed"  # The independent file scan caught .env.
         assert checked["requirements_approved"] and checked["design_approved"]
         assert not checked["wordpress_setup"]["first_check"]
@@ -477,3 +485,27 @@ def test_only_complete_storefront_qualifies_for_react_setup(tmp_path):
     for name in ("Home", "Shop", "Cart", "SignIn", "Wishlist"):
         (pages / f"{name}.tsx").write_text("export {}")
     assert VerificationRunner().run(workspace)["frontend_bootstrap_available"]
+
+
+def test_local_shop_checks_do_not_confirm_external_outcomes(monkeypatch):
+    from app.services import verification, wordpress
+
+    criteria = [
+        "WordPress accessible on preview link",
+        "Email received after order placement with correct info",
+        "Payments succeed in Razorpay Test Mode for all payment options",
+        "Buttons have correct colors and rounded corners",
+    ]
+    model_result = verification.AcceptanceReview(assessments=[
+        verification.CriterionAssessment(jira_task_key="SHOP-1", criterion=criterion,
+                                         status="met", evidence_paths=["style.css"], explanation="Model claim.")
+        for criterion in criteria
+    ])
+    fake_client = SimpleNamespace(responses=SimpleNamespace(parse=lambda **kwargs: SimpleNamespace(output_parsed=model_result)))
+    monkeypatch.setattr(verification.settings, "openai_api_key", "fixture")
+    monkeypatch.setattr("openai.OpenAI", lambda **kwargs: fake_client)
+    checks = [{"name": name, "kind": kind, "status": "passed", "exit_code": 0}
+              for name, kind in [(wordpress.CHECK_NAME, "smoke"), (wordpress.COMMERCE_CHECK, "integration")]]
+    review = AcceptanceReviewer().review(tasks=[{"jira_task_key": "SHOP-1", "acceptance_criteria": criteria}],
+                                        files=[{"path": "style.css"}], checks=checks)
+    assert [a["status"] for a in review["assessments"]] == ["unclear", "unclear", "unclear", "met"]

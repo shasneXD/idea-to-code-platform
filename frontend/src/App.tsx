@@ -75,7 +75,7 @@ type Run = {
   verification_results?: { status: string; criteria_review_status?: string; criteria_review_reason?: string; frontend_bootstrap_available?: boolean }
   verification_activity?: string | null
   verification_after_setup?: boolean
-  wordpress_setup?: { themes: string[]; ready: boolean; first_check: boolean; dependency_recheck?: boolean; install_command: string } | null
+  wordpress_setup?: { themes: string[]; ready: boolean; first_check: boolean; dependency_recheck?: boolean; order_check_pending?: boolean; install_command: string } | null
   frontend_setup_path?: string
   coding_workspace_path?: string
   coding_results?: {
@@ -557,13 +557,14 @@ npm install`}</pre>
           {run.wordpress_setup && <div className="requirement-list">
             <strong>WordPress theme · {run.wordpress_setup.themes.join(', ')}</strong>
             {run.wordpress_setup.dependency_recheck && <p>The previous check ran without WooCommerce. Select “Verify WordPress theme” to check the saved theme with the plugin active.</p>}
+            {run.wordpress_setup.order_check_pending && <p>Test a cart quantity change and the stock balance after processing a guest order in a temporary shop.</p>}
             <p>The smoke test parses PHP, activates the theme in a temporary WordPress site and renders its home page. Checkout and email delivery need separate tests.</p>
             {!run.wordpress_setup.ready && <>
               <p>Run this once in a second terminal to install the verification tool.</p>
               <pre>{run.wordpress_setup.install_command}</pre>
             </>}
             {run.verification_results.status !== 'passed' && (run.wordpress_setup.first_check || (run.retry_counts?.verification ?? 0) < 2) &&
-              <button className="action-button" disabled={busy} onClick={() => runVerification(true)}>{verifying ? (step || 'Verifying theme…') : 'Verify WordPress theme'}</button>}
+              <button className="action-button" disabled={busy} onClick={() => runVerification(true)}>{verifying ? (step || 'Verifying theme…') : run.wordpress_setup.order_check_pending ? 'Verify cart and stock' : 'Verify WordPress theme'}</button>}
           </div>}
           <h3>Test and build checks</h3>
           {run.test_results?.checks.map((check, index) => <details className="requirement-list verification-check" key={`${check.name}-${index}`}>

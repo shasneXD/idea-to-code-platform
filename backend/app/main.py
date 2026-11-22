@@ -686,6 +686,9 @@ def _wordpress_setup(run_id: str, state: dict) -> dict | None:
     dependency_recheck = bool(previous.get("command") and previous.get("status") == "failed"
                               and not previous.get("woocommerce_version") and not retries.get("woocommerce_setup")
                               and wordpress.needs_woocommerce(themes))
+    order_check_pending = bool(previous.get("status") == "passed" and previous.get("woocommerce_version")
+                               and not retries.get("woocommerce_order_check")
+                               and not any(c.get("name") == wordpress.COMMERCE_CHECK for c in checks))
     command = ["npm", "install", "--prefix", str(wordpress.tool_directory(root)), wordpress.PLAYGROUND_PACKAGE]
     if os.getenv("IDEA_TO_CODE_COMPOSE") == "1":
         command = ["docker", "compose", "exec", "api", *command]
@@ -693,9 +696,11 @@ def _wordpress_setup(run_id: str, state: dict) -> dict | None:
         "themes": [p.name for p in themes],
         "ready": wordpress.playground_cli(root).is_file(),
         "install_command": shlex.join(command),
-        "first_check": dependency_recheck or (not previous.get("command") and not retries.get("wordpress_setup")
-                                               and not retries.get("woocommerce_setup")),
+        "first_check": dependency_recheck or order_check_pending or (
+            not previous.get("command") and not retries.get("wordpress_setup") and not retries.get("woocommerce_setup")
+        ),
         "dependency_recheck": dependency_recheck,
+        "order_check_pending": order_check_pending,
     }
 
 
@@ -752,7 +757,10 @@ def _execute_verification(run_id: str, *, retry: bool) -> None:
     if after_setup:
         counts["verified_after_setup"] = 1
     elif first_wordpress_check:
-        counts["woocommerce_setup" if wp["dependency_recheck"] else "wordpress_setup"] = 1
+        if wp["order_check_pending"]:
+            counts["woocommerce_order_check"] = 1
+        else:
+            counts["woocommerce_setup" if wp["dependency_recheck"] else "wordpress_setup"] = 1
     elif retry:
         counts["verification"] += 1
 
