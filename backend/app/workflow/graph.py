@@ -497,14 +497,60 @@ def build_graph(
             architecture=state.get("architecture", {}),
             files=current_files,
         )
+        existing_paths = {item["path"] for item in current_files}
+        task_for_model = {**task, "existing_workspace_paths": sorted(existing_paths)}
         change, model_metadata = code_agent.implement_task(
-            task=task,
+            task=task_for_model,
             architecture=state.get("architecture", {}),
             current_files=retrieved["context_files"],
         )
         editable_paths = {
             item["path"] for item in retrieved["context_files"] if item.get("editable")
         }
+        uncontextualized_targets = {
+            item.path for item in change.files if item.path in existing_paths and item.path not in editable_paths
+        }
+        if uncontextualized_targets:
+            retrieved = CodeRetriever.include_existing_edit_targets(
+                result=retrieved,
+                files=current_files,
+                paths=uncontextualized_targets,
+            )
+            task_for_model = {
+                **task_for_model,
+                "context_repair_feedback": (
+                    "The previous response targeted an existing file that was not in the editable RAG context. "
+                    "That complete file is now supplied and marked editable. Rework this task using the supplied "
+                    "file content; do not overwrite any other existing path unless it is marked editable."
+                ),
+            }
+            first_attempt_metadata = model_metadata
+            change, model_metadata = code_agent.implement_task(
+                task=task_for_model,
+                architecture=state.get("architecture", {}),
+                current_files=retrieved["context_files"],
+            )
+            editable_paths = {
+                item["path"] for item in retrieved["context_files"] if item.get("editable")
+            }
+            repeated_uncontextualized_targets = {
+                item.path for item in change.files if item.path in existing_paths and item.path not in editable_paths
+            }
+            if repeated_uncontextualized_targets:
+                raise ValueError(
+                    "The coding model again targeted existing files outside its editable RAG context: "
+                    + ", ".join(sorted(repeated_uncontextualized_targets))
+                )
+            model_metadata = {
+                **model_metadata,
+                "duration_ms": (first_attempt_metadata.get("duration_ms") or 0)
+                + (model_metadata.get("duration_ms") or 0),
+                "input_tokens": (first_attempt_metadata.get("input_tokens") or 0)
+                + (model_metadata.get("input_tokens") or 0),
+                "output_tokens": (first_attempt_metadata.get("output_tokens") or 0)
+                + (model_metadata.get("output_tokens") or 0),
+                "context_repair_attempts": 1,
+            }
         written = workspace.write_files(
             [item.model_dump(mode="json") for item in change.files],
             allowed_existing_paths=editable_paths,
