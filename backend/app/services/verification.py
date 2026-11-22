@@ -83,6 +83,19 @@ class VerificationRunner:
 
         pyproject_roots = self._find_project_roots(root, "pyproject.toml")
         test_roots = self._python_test_roots(root)
+        frontend_pages = root / "frontend" / "src" / "pages"
+        frontend_bootstrap_available = (
+            not package_roots
+            and frontend_pages.is_dir()
+            and any(frontend_pages.glob("*.tsx"))
+        )
+        if frontend_bootstrap_available:
+            checks.append(_check(
+                name="Frontend project setup",
+                kind="setup",
+                status="blocked",
+                summary="React page files exist under frontend/src/pages, but package.json and the application entrypoint are missing. Add the generated-project scaffold before running tests or a build.",
+            ))
         python_roots = sorted(set(pyproject_roots + test_roots))
         for project_root in python_roots:
             pyproject = project_root / "pyproject.toml"
@@ -107,7 +120,12 @@ class VerificationRunner:
         failed = any(item["status"] == "failed" for item in checks)
         blocked = any(item["status"] == "blocked" for item in checks)
         status = "failed" if failed else "blocked" if blocked else "passed"
-        return {"status": status, "checks": checks, "completed_at": time.time()}
+        return {
+            "status": status,
+            "checks": checks,
+            "completed_at": time.time(),
+            "frontend_bootstrap_available": frontend_bootstrap_available,
+        }
 
     @staticmethod
     def _module_available(module: str) -> bool:

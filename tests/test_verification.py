@@ -4,8 +4,10 @@ import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from app import main
 from app.services.coding_workspace import CodingWorkspace
+from app.services.frontend_scaffold import bootstrap_frontend
 from app.services.verification import AcceptanceReviewer, VerificationRunner
 from app.workflow.graph import build_graph
 from fastapi.testclient import TestClient
@@ -15,13 +17,17 @@ from langgraph.types import Command
 
 def test_verification_blocks_when_workspace_has_no_test_or_build_commands(tmp_path: Path) -> None:
     workspace = CodingWorkspace("verify-run-123", tmp_path / "workspaces")
-    workspace.write_files([{"path": "README.md", "content": "Generated project", "purpose": "docs"}])
+    workspace.write_files([
+        {"path": "README.md", "content": "Generated project", "purpose": "docs"},
+        {"path": "frontend/src/pages/Home.tsx", "content": "export const Home = () => null", "purpose": "page"},
+    ])
 
     result = VerificationRunner().run(workspace)
 
     assert result["status"] == "blocked"
     assert any(item["kind"] == "setup" and item["status"] == "blocked" for item in result["checks"])
     assert next(item for item in result["checks"] if item["kind"] == "security")["status"] == "passed"
+    assert result["frontend_bootstrap_available"] is True
 
 
 def test_node_scripts_run_without_forwarding_credentials(tmp_path: Path, monkeypatch) -> None:
@@ -173,6 +179,57 @@ def test_verification_node_resumes_from_completed_coding_checkpoint(tmp_path: Pa
     assert result["current_stage"] == "verification"
     assert result["verification_results"]["status"] == "passed"
     assert result["acceptance_criteria_results"][0]["status"] == "met"
+
+
+def test_frontend_scaffold_adds_missing_files_without_overwriting_pages(tmp_path: Path) -> None:
+    workspace = CodingWorkspace("scaffold-run-123", tmp_path / "workspaces")
+    pages = workspace.path / "frontend" / "src" / "pages"
+    pages.mkdir(parents=True)
+    for name in ("Home", "Shop", "Wishlist", "Cart", "SignIn"):
+        (pages / f"{name}.tsx").write_text(f"export const {name} = () => null", encoding="utf-8")
+    original_home = (pages / "Home.tsx").read_text(encoding="utf-8")
+
+    created = bootstrap_frontend(workspace)
+
+    assert "frontend/package.json" in {item["path"] for item in created}
+    assert "frontend/src/App.tsx" in {item["path"] for item in created}
+    assert (pages / "Home.tsx").read_text(encoding="utf-8") == original_home
+    assert '"test": "vitest run"' in (workspace.path / "frontend/package.json").read_text(encoding="utf-8")
+
+    with pytest.raises(ValueError, match="missing page files"):
+        bootstrap_frontend(CodingWorkspace("scaffold-empty-123", tmp_path / "workspaces"))
+
+
+def test_frontend_scaffold_api_creates_files_in_existing_saved_run(monkeypatch, tmp_path: Path) -> None:
+    run_id = "scaffold-api-123"
+    monkeypatch.setattr(main.settings, "coding_workspace_root", str(tmp_path / "workspaces"))
+    workspace = CodingWorkspace(run_id)
+    pages = workspace.path / "frontend" / "src" / "pages"
+    pages.mkdir(parents=True)
+    for name in ("Home", "Shop", "Wishlist", "Cart", "SignIn"):
+        (pages / f"{name}.tsx").write_text(f"export const {name} = () => null", encoding="utf-8")
+    state = {
+        "run_id": run_id,
+        "status": "completed",
+        "current_stage": "verification",
+        "verification_results": {"status": "needs_human", "frontend_bootstrap_available": True},
+        "coding_workspace_path": str(workspace.path),
+        "events": [],
+    }
+
+    class FakeGraph:
+        def get_state(self, _config):
+            return SimpleNamespace(values=state.copy(), next=())
+
+        def update_state(self, _config, values, **_kwargs):
+            state.update(values)
+
+    monkeypatch.setattr(main, "graph", FakeGraph())
+    response = TestClient(main.app).post(f"/api/runs/{run_id}/verification/frontend-scaffold")
+
+    assert response.status_code == 200
+    assert (workspace.path / "frontend/package.json").is_file()
+    assert response.json()["frontend_setup_path"] == str(workspace.path / "frontend")
 
 
 def test_verification_api_starts_and_bounds_retries(monkeypatch) -> None:

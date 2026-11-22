@@ -72,7 +72,8 @@ type Run = {
   retry_counts?: { coding?: number; coding_recoveries?: number; verification?: number }
   test_results?: { status: string; checks: VerificationCheck[] }
   acceptance_criteria_results?: AcceptanceAssessment[]
-  verification_results?: { status: string; criteria_review_status?: string; criteria_review_reason?: string }
+  verification_results?: { status: string; criteria_review_status?: string; criteria_review_reason?: string; frontend_bootstrap_available?: boolean }
+  frontend_setup_path?: string
   coding_workspace_path?: string
   coding_results?: {
     jira_task_key: string
@@ -299,6 +300,19 @@ export default function App() {
     }
   }
 
+  async function createFrontendScaffold() {
+    if (!run) return
+    setBusy(true)
+    setError('')
+    try {
+      setRun(await request<Run>(`/api/runs/${run.run_id}/verification/frontend-scaffold`, { method: 'POST' }))
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not add the frontend project setup')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function importBackup(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
     if (!file) return
@@ -479,6 +493,13 @@ export default function App() {
             <strong><code>{item.jira_task_key}</code> · {item.status.replaceAll('_', ' ')}</strong><p>{item.criterion}</p><small>{item.explanation}</small>{item.evidence_paths.length > 0 && <p>Evidence: {item.evidence_paths.map(path => <code key={path}>{path} </code>)}</p>}
           </div>) : <p>No Jira acceptance criteria were available for automated review.</p>}
           {run.verification_results.criteria_review_reason && <p>{run.verification_results.criteria_review_reason}</p>}
+          {run.verification_results.status !== 'passed' && run.current_stage === 'verification' && !run.frontend_setup_path && (run.verification_results.frontend_bootstrap_available || run.test_results?.checks.some(check => check.kind === 'setup' && check.status === 'blocked')) && <div className="requirement-list">
+            <strong>Missing frontend project setup?</strong>
+            <p>If the report says no test/build command was found, add the standard React/Vite shell to this saved workspace. It creates only missing setup files and preserves the generated pages.</p>
+            <button className="secondary-button" disabled={busy} onClick={createFrontendScaffold}>{busy ? 'Adding setup…' : 'Add frontend project setup'}</button>
+            {run.frontend_setup_path && <p>Then install the generated project’s dependencies:</p>}
+            {run.frontend_setup_path && <pre>{`cd "${run.frontend_setup_path}"\nnpm install`}</pre>}
+          </div>}
           {run.verification_results.status !== 'passed' && (run.retry_counts?.verification ?? 0) < 2 && <button className="secondary-button retry-button" disabled={busy} onClick={() => runVerification(true)}>{busy ? 'Retrying checks…' : 'Rerun checks after reviewing'}</button>}
           {run.verification_results.status === 'passed' && <p className="completion-note">Tests passed and acceptance criteria are supported by the reviewed evidence.</p>}
         </section>}

@@ -45,7 +45,7 @@ The implementation starts with `backend/app/workflow/state.py`. It is intentiona
 | Design/architecture | `design_spec`, `design_approved`, `architecture`, `architecture_approved` |
 | Planning | `jira_project_key`, `jira_plan`, `jira_plan_approved`, `jira_plan_feedback`, `jira_plan_revision_count`, `jira_issue_map`, `stories`, `engineering_tasks` |
 | Coding | `implementation_plan`, `coding_tasks`, `coding_task_index`, `coding_workspace_path`, `coding_results` (retrieved sources and file hashes), `workspace`, `generated_files`, `repository`, `branch`, `commits`, `pull_request` |
-| Verification | `test_results`, `lint_results`, `typecheck_results`, `build_result`, acceptance-criteria coverage |
+| Verification | `test_results`, `lint_results`, `typecheck_results`, `build_result`, acceptance-criteria coverage, `verification_results`, optional `frontend_setup_path` |
 | Release | `deployment_approval`, `deployment`, `health_check` |
 | Runtime | `current_stage`, `status`, `events`, `errors`, `retry_counts`, `approval_requests` |
 
@@ -73,6 +73,7 @@ Large file contents and tool logs belong in object storage/workspace; state stor
 | `finish_coding` | Deterministic | Mark task-by-task implementation complete and retain the run checkpoint |
 | `retry_coding_task` | Deterministic API resume | Retry only the current task, at most twice; preserve earlier task outputs |
 | `verify_generated_code` | Deterministic runner + optional OpenAI review | Discover nested project roots, run configured checks, scan for likely secrets, and compare each Jira acceptance criterion against supplied source evidence |
+| `verification/frontend-scaffold` | Deterministic workspace tool | Add missing React/Vite entrypoint, navigation shell, and test/build configuration without replacing generated pages; dependency installation remains a user action |
 | `verification/start` and `verification/retry` | Human-triggered API resume | Run or rerun checks without restarting earlier workflow nodes; cap reruns at two |
 | `github_publish` | Deterministic API node | Branch/commits/PR/checks; idempotent operation keys |
 | `approve_deploy` | Human interrupt | Explicit release approval |

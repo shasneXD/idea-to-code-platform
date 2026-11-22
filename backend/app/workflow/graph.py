@@ -625,6 +625,7 @@ def build_graph(
                 "status": overall,
                 "criteria_review_status": criteria_report.get("status"),
                 "criteria_review_reason": criteria_report.get("reason"),
+                "frontend_bootstrap_available": test_report.get("frontend_bootstrap_available", False),
                 "completed_at": _utc_now(),
             },
             "events": [_event("verification", f"Verification finished with status: {overall}.", "error" if overall == "failed" else "info")],

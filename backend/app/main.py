@@ -17,6 +17,8 @@ from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import settings
+from app.services.coding_workspace import CodingWorkspace, WorkspaceError
+from app.services.frontend_scaffold import bootstrap_frontend
 from app.workflow.graph import build_graph
 from app.workflow.state import ApprovalRecord, WorkflowEvent, WorkflowState
 
@@ -627,3 +629,42 @@ def start_verification(run_id: str) -> dict:
 def retry_verification(run_id: str) -> dict:
     """Re-run checks after a human has inspected or changed the workspace."""
     return _run_verification(run_id, retry=True)
+
+
+@app.post("/api/runs/{run_id}/verification/frontend-scaffold")
+def create_frontend_scaffold(run_id: str) -> dict:
+    """Create only the missing React/Vite shell in the saved workspace."""
+    config = _thread_config(run_id)
+    snapshot = graph.get_state(config)
+    if not snapshot.values:
+        raise HTTPException(status_code=404, detail="Run not found")
+    report = snapshot.values.get("verification_results", {})
+    if snapshot.values.get("current_stage") != "verification" or not report:
+        raise HTTPException(status_code=409, detail="The saved run is not eligible for the frontend scaffold action")
+
+    try:
+        workspace = CodingWorkspace(run_id)
+        created_files = bootstrap_frontend(workspace)
+    except (ValueError, WorkspaceError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    updated_report = {**report, "frontend_bootstrap_available": False}
+    graph.update_state(
+        config,
+        {
+            "verification_results": updated_report,
+            "frontend_setup_path": str(workspace.path / "frontend"),
+            "events": [
+                {
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "stage": "verification",
+                    "message": f"Added the minimal frontend shell ({len(created_files)} files) without replacing generated pages.",
+                    "kind": "info",
+                }
+            ],
+        },
+        as_node="verify_generated_code",
+    )
+    result = _run_response(run_id)
+    result["scaffold_files_created"] = [item["path"] for item in created_files]
+    return result

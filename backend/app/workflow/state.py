@@ -99,6 +99,7 @@ class WorkflowState(TypedDict, total=False):
     build_result: dict[str, Any]
     acceptance_criteria_results: list[dict[str, Any]]
     verification_results: dict[str, Any]
+    frontend_setup_path: str
     deployment_approval: bool
     deployment: dict[str, Any]
     health_check: dict[str, Any]
