@@ -29,7 +29,7 @@ def test_verification_blocks_when_workspace_has_no_test_or_build_commands(tmp_pa
     assert result["status"] == "blocked"
     assert any(item["kind"] == "setup" and item["status"] == "blocked" for item in result["checks"])
     assert next(item for item in result["checks"] if item["kind"] == "security")["status"] == "passed"
-    assert result["frontend_bootstrap_available"] is True
+    assert result["frontend_bootstrap_available"] is False
 
 
 def test_node_scripts_run_without_forwarding_credentials(tmp_path: Path, monkeypatch) -> None:
@@ -370,3 +370,73 @@ def test_verify_after_scaffold_resumes_only_verification_from_sqlite(monkeypatch
         assert result["status"] == "completed" and result["next_nodes"] == []
         assert result["current_stage"] == "verification" and result.get("errors", []) == []
         assert result["coding_task_index"] == 1
+
+
+def test_wordpress_verification_reuses_checkpoint_and_picks_theme_action(monkeypatch, tmp_path):
+    import zipfile
+
+    from app.services import wordpress
+
+    run_id = "wordpress-candle-shop"
+    root = tmp_path / "workspaces"
+    monkeypatch.setattr(main.settings, "checkpoint_backend", "sqlite")
+    monkeypatch.setattr(main.settings, "checkpoint_sqlite_path", str(tmp_path / "runs.sqlite"))
+    monkeypatch.setattr(main.settings, "coding_workspace_root", str(root))
+    monkeypatch.setattr(main.settings, "openai_api_key", None)
+    workspace = CodingWorkspace(run_id, root)
+    theme = workspace.path / "wp-content/themes/candle-shop-theme"
+    theme.mkdir(parents=True)
+    (theme / "style.css").write_text("/* Theme Name: Candle Shop */")
+    (theme / "index.php").write_text("<?php echo 'Candles';")
+    (theme / ".env").write_text("test marker")
+    (theme / "linked.txt").symlink_to(tmp_path / "runs.sqlite")
+    base = f"/api/runs/{run_id}"
+    with TestClient(main.app) as client:
+        main.graph.update_state(main._thread_config(run_id), {
+            "run_id": run_id, "status": "completed", "current_stage": "verification",
+            "requirements_approved": True, "design_approved": True, "coding_tasks": [],
+            "coding_workspace_path": str(workspace.path), "retry_counts": {"verification": 2},
+            "verification_results": {"status": "needs_human"},
+            "test_results": {"checks": [{"kind": "setup", "status": "blocked", "name": "Test/build setup"}]},
+        }, as_node="verify_generated_code")
+        restored = client.get(base).json()
+        assert restored["wordpress_setup"]["first_check"]
+        assert not restored["wordpress_setup"]["ready"]
+        assert not restored["verification_results"]["frontend_bootstrap_available"]
+        assert client.post(base + "/verification/frontend-scaffold").status_code == 409
+        assert not (workspace.path / "frontend").exists()
+        assert client.post(base + "/verification/retry").status_code == 409
+        assert client.get(base).json()["retry_counts"] == {"verification": 2}
+        cli = wordpress.playground_cli(root)
+        cli.parent.mkdir(parents=True)
+        cli.touch(mode=0o755)
+
+        def fake_cli(argv, **kwargs):
+            assert Path(argv[0]) == cli and argv[1] == "run-blueprint"
+            assert not any("mount" in arg for arg in argv)
+            assert "OPENAI_API_KEY" not in kwargs["env"]
+            work = kwargs["cwd"]
+            spec = json.loads((work / "blueprint.json").read_text())
+            assert spec["features"]["networking"] is False
+            assert any(s["step"] == "activateTheme" and s["themeFolderName"] == theme.name for s in spec["steps"])
+            with zipfile.ZipFile(work / "theme-0.zip") as bundle:
+                assert set(bundle.namelist()) == {"candle-shop-theme/style.css", "candle-shop-theme/index.php"}
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", fake_cli)
+        checked = client.post(base + "/verification/retry").json()
+        check = next(c for c in checked["test_results"]["checks"] if c["name"] == wordpress.CHECK_NAME)
+        assert check["status"] == "passed" and check["kind"] == "smoke"
+        assert checked["test_results"]["status"] == "failed"  # The independent file scan caught .env.
+        assert checked["requirements_approved"] and checked["design_approved"]
+        assert not checked["wordpress_setup"]["first_check"]
+        assert client.post(base + "/verification/retry").status_code == 409
+
+
+def test_only_complete_storefront_qualifies_for_react_setup(tmp_path):
+    workspace = CodingWorkspace("react-eligibility", tmp_path)
+    pages = workspace.path / "frontend/src/pages"
+    pages.mkdir(parents=True)
+    for name in ("Home", "Shop", "Cart", "SignIn", "Wishlist"):
+        (pages / f"{name}.tsx").write_text("export {}")
+    assert VerificationRunner().run(workspace)["frontend_bootstrap_available"]

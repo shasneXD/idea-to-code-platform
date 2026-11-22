@@ -75,6 +75,7 @@ type Run = {
   verification_results?: { status: string; criteria_review_status?: string; criteria_review_reason?: string; frontend_bootstrap_available?: boolean }
   verification_activity?: string | null
   verification_after_setup?: boolean
+  wordpress_setup?: { themes: string[]; ready: boolean; first_check: boolean; install_command: string } | null
   frontend_setup_path?: string
   coding_workspace_path?: string
   coding_results?: {
@@ -545,7 +546,7 @@ export default function App() {
           <button className="action-button" disabled={busy} onClick={() => runVerification()}>{verifying ? 'Running checks…' : 'Run tests and review'}</button>
         </section>}
         {run.verification_results && <section ref={verificationPanel} className="review-panel verification-panel">
-          <div className="eyebrow">{run.verification_after_setup || verifying ? 'PREVIOUS VERIFICATION' : 'VERIFICATION'} · {run.verification_results.status.replaceAll('_', ' ')}</div>
+          <div className="eyebrow">{run.verification_after_setup || run.wordpress_setup?.first_check || verifying ? 'PREVIOUS VERIFICATION' : 'VERIFICATION'} · {run.verification_results.status.replaceAll('_', ' ')}</div>
           {run.verification_after_setup && !verifying && <div role="status" className="requirement-list">
             <strong>Frontend setup is ready</strong>
             <p>The report below predates setup. Install the dependencies in a second terminal, then select “Verify frontend setup”.</p>
@@ -553,6 +554,16 @@ export default function App() {
 npm install`}</pre>
           </div>}
           {run.verification_after_setup && <button className="action-button" disabled={busy} onClick={() => runVerification(true)}>{verifying ? (step || 'Running checks…') : 'Verify frontend setup'}</button>}
+          {run.wordpress_setup && <div className="requirement-list">
+            <strong>WordPress theme · {run.wordpress_setup.themes.join(', ')}</strong>
+            <p>The smoke test parses PHP, activates the theme in a temporary WordPress site and renders its home page. Checkout and email delivery need separate tests.</p>
+            {!run.wordpress_setup.ready && <>
+              <p>Run this once in a second terminal to install the verification tool.</p>
+              <pre>{run.wordpress_setup.install_command}</pre>
+            </>}
+            {run.verification_results.status !== 'passed' && (run.wordpress_setup.first_check || (run.retry_counts?.verification ?? 0) < 2) &&
+              <button className="action-button" disabled={busy} onClick={() => runVerification(true)}>{verifying ? (step || 'Verifying theme…') : 'Verify WordPress theme'}</button>}
+          </div>}
           <h3>Test and build checks</h3>
           {run.test_results?.checks.map((check, index) => <details className="requirement-list verification-check" key={`${check.name}-${index}`}>
             <summary><strong>{check.name}</strong><span className={`verification-status ${check.status}`}>{check.status}</span><small>{check.summary}</small></summary>
@@ -565,12 +576,12 @@ npm install`}</pre>
             <strong><code>{item.jira_task_key}</code> · {item.status.replaceAll('_', ' ')}</strong><p>{item.criterion}</p><small>{item.explanation}</small>{item.evidence_paths.length > 0 && <p>Evidence: {item.evidence_paths.map(path => <code key={path}>{path} </code>)}</p>}
           </div>) : <p>No Jira acceptance criteria were available for automated review.</p>}
           {run.verification_results.criteria_review_reason && <p>{run.verification_results.criteria_review_reason}</p>}
-          {run.verification_results.status !== 'passed' && run.current_stage === 'verification' && !run.frontend_setup_path && (run.verification_results.frontend_bootstrap_available || run.test_results?.checks.some(check => check.kind === 'setup' && check.status === 'blocked')) && <div className="requirement-list">
+          {run.verification_results.status !== 'passed' && run.current_stage === 'verification' && !run.frontend_setup_path && run.verification_results.frontend_bootstrap_available && <div className="requirement-list">
             <strong>Missing frontend project setup?</strong>
             <p>If the report says no test/build command was found, add the standard React/Vite shell to this saved workspace. It creates only missing setup files and preserves the generated pages.</p>
             <button className="secondary-button" disabled={busy} onClick={createFrontendScaffold}>{verificationAction === 'setup' ? 'Adding setup…' : 'Add frontend project setup'}</button>
           </div>}
-          {run.verification_results.status !== 'passed' && !run.verification_after_setup && (run.retry_counts?.verification ?? 0) < 2 && <button className="secondary-button retry-button" disabled={busy} onClick={() => runVerification(true)}>{verifying ? (step || 'Running checks…') : 'Rerun checks after reviewing'}</button>}
+          {run.verification_results.status !== 'passed' && !run.verification_after_setup && !run.wordpress_setup && (run.retry_counts?.verification ?? 0) < 2 && <button className="secondary-button retry-button" disabled={busy} onClick={() => runVerification(true)}>{verifying ? (step || 'Running checks…') : 'Rerun checks after reviewing'}</button>}
           {run.verification_results.status === 'passed' && <p className="completion-note">Tests passed and acceptance criteria are supported by the reviewed evidence.</p>}
         </section>}
         {run.status === 'completed' && !run.jira_issue_map && <p className="completion-note">Design approved. This run is ready for Jira planning.</p>}

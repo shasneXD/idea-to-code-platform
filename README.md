@@ -75,6 +75,16 @@ After coding finishes, use **Run tests and review** in the same run page. If che
 
 If verification reports that frontend setup is missing, select **Add frontend project setup**. The run page then shows the workspace path. In a terminal, enter that `frontend` directory, run `npm install`, then return to the same run and rerun verification.
 
+### Verify a generated WordPress theme
+
+Open the existing run. The verification panel recognizes themes under `wp-content/themes/` and standalone themes with a `Theme Name` header. Run the one-time installation command it displays in a second terminal. For a native backend launched at the repository root with default settings, use Node 24 and run:
+
+```bash
+npm install --prefix .idea-to-code/tools/wordpress @wp-playground/cli@3.1.65
+```
+
+Select **Verify WordPress theme**. The first check downloads WordPress core and caches it outside the generated workspace. The runner copies theme files into a temporary site, parses the PHP files, activates each theme and checks that its front page renders. The command output identifies template or activation failures. This smoke test uses a fresh WordPress database. Checkout, email delivery and third-party plugin behavior need their own integration tests. With Docker Compose, run the installation command shown in the UI from the platform repository so it installs the tool in the API volume.
+
 Requirements, design, and Jira plan generation use `OPENAI_API_KEY` when configured. Configure `JIRA_EMAIL` and `JIRA_API_TOKEN` in the local `.env`; the connected Jira site and shared sample project (`SCRUM`, “My Software Team”) are prefilled in `.env.example`. Check the issue type names if you change projects. The plan is shown for approval before Jira writes. Jira API tokens are managed from [Atlassian account security](https://id.atlassian.com/manage-profile/security/api-tokens); create a dedicated token with only the access required for this project. Do not share the token in chat or commit `.env`.
 
 Jira and GitHub are configured once for the platform and reused by all generated projects. The connected Jira sample project is `SCRUM`; each run gets a separate epic, stories, and linked subtasks in that shared project. The connected GitHub owner is `shasneXD`; each generated project receives its own repository under that owner. No per-project credential entry is planned.

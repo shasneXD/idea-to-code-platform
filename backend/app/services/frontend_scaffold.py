@@ -1,6 +1,15 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from app.services.coding_workspace import CodingWorkspace
+
+REQUIRED_PAGES = ("Home.tsx", "Shop.tsx", "Wishlist.tsx", "Cart.tsx", "SignIn.tsx")
+
+
+def missing_scaffold_pages(root: Path) -> list[str]:
+    pages = root / "frontend" / "src" / "pages"
+    return [name for name in REQUIRED_PAGES if not (pages / name).is_file()]
 
 FILES = {
     "frontend/package.json": '''{
@@ -150,9 +159,7 @@ button, input, textarea { font: inherit; }
 
 def bootstrap_frontend(workspace: CodingWorkspace) -> list[dict[str, str]]:
     """Create a minimal React/Vite testable shell without replacing generated pages."""
-    pages_root = workspace.path / "frontend" / "src" / "pages"
-    required_pages = ("Home.tsx", "Shop.tsx", "Wishlist.tsx", "Cart.tsx", "SignIn.tsx")
-    missing_pages = [name for name in required_pages if not (pages_root / name).is_file()]
+    missing_pages = missing_scaffold_pages(workspace.path)
     if missing_pages:
         raise ValueError("Cannot scaffold the storefront; missing page files: " + ", ".join(missing_pages))
     missing_files = [

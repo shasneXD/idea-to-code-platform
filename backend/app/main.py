@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shlex
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,10 +19,10 @@ from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import settings
-from app.services import verification_activity
+from app.services import verification_activity, wordpress
 from app.services.coding_workspace import CodingWorkspace, WorkspaceError
 from app.services.design_generator import DesignSchemaError
-from app.services.frontend_scaffold import bootstrap_frontend
+from app.services.frontend_scaffold import bootstrap_frontend, missing_scaffold_pages
 from app.workflow.graph import build_graph
 from app.workflow.state import ApprovalRecord, WorkflowEvent, WorkflowState
 
@@ -217,8 +218,20 @@ def _run_response(run_id: str) -> dict:
             "architecture": snapshot.values.get("architecture", {}),
             "choices": ["approved", "changes_requested", "rejected"],
         }
+    workspace_root = Path(settings.coding_workspace_root).expanduser().resolve()
+    root = workspace_root / run_id
+    report = snapshot.values.get("verification_results")
+    if report and snapshot.values.get("current_stage") == "verification":
+        # Recalculate actions for saved reports produced before stack detection.
+        report = {**report, "frontend_bootstrap_available": (
+            not snapshot.values.get("frontend_setup_path") and not (root / "frontend/package.json").exists()
+            and not missing_scaffold_pages(root)
+            and report.get("frontend_bootstrap_available", True)
+        )}
     return {
         **snapshot.values,
+        **({"verification_results": report} if report else {}),
+        "wordpress_setup": _wordpress_setup(run_id, snapshot.values),
         "next_nodes": list(snapshot.next),
         "verification_activity": verification_activity.current(run_id),
         "verification_after_setup": _awaiting_setup_review(snapshot.values),
@@ -659,6 +672,26 @@ def _awaiting_setup_review(state: dict) -> bool:
                 and not state.get("retry_counts", {}).get("verified_after_setup"))
 
 
+def _wordpress_setup(run_id: str, state: dict) -> dict | None:
+    if state.get("current_stage") != "verification" or not state.get("verification_results"):
+        return None
+    root = Path(settings.coding_workspace_root).expanduser().resolve()
+    themes = wordpress.theme_directories(root / run_id)
+    if not themes:
+        return None
+    checks = state.get("test_results", {}).get("checks", [])
+    attempted = any(c.get("name") == wordpress.CHECK_NAME and c.get("command") for c in checks)
+    command = ["npm", "install", "--prefix", str(wordpress.tool_directory(root)), wordpress.PLAYGROUND_PACKAGE]
+    if os.getenv("IDEA_TO_CODE_COMPOSE") == "1":
+        command = ["docker", "compose", "exec", "api", *command]
+    return {
+        "themes": [p.name for p in themes],
+        "ready": wordpress.playground_cli(root).is_file(),
+        "install_command": shlex.join(command),
+        "first_check": not attempted and not state.get("retry_counts", {}).get("wordpress_setup"),
+    }
+
+
 def _run_verification(run_id: str, *, retry: bool) -> dict:
     try:
         with verification_activity.track(run_id):
@@ -681,15 +714,20 @@ def _execute_verification(run_id: str, *, retry: bool) -> None:
     verification = snapshot.values.get("verification_results")
     retry_counts = snapshot.values.get("retry_counts", {})
     after_setup = retry and _awaiting_setup_review(snapshot.values)
+    first_wordpress_check = False
     if retry:
         if not verification:
             raise HTTPException(status_code=409, detail="Verification has not been run yet")
         if verification.get("status") == "passed":
             raise HTTPException(status_code=409, detail="Verification already passed")
+        wp = _wordpress_setup(run_id, snapshot.values)
+        if wp and not wp["ready"]:
+            raise HTTPException(409, "Install the WordPress verification tool shown on the run page first.")
+        first_wordpress_check = bool(wp and wp["first_check"])
         retries = retry_counts.get("verification", 0)
         if after_setup and not (Path(snapshot.values["frontend_setup_path"]) / "node_modules").is_dir():
             raise HTTPException(409, "Run npm install in the generated frontend folder, then run verification.")
-        if retries >= 2 and not after_setup:
+        if retries >= 2 and not after_setup and not first_wordpress_check:
             raise HTTPException(status_code=409, detail="Verification retry limit reached; review failures and workspace manually")
     else:
         if (
@@ -706,6 +744,8 @@ def _execute_verification(run_id: str, *, retry: bool) -> None:
     counts["verification"] = retries
     if after_setup:
         counts["verified_after_setup"] = 1
+    elif first_wordpress_check:
+        counts["wordpress_setup"] = 1
     elif retry:
         counts["verification"] += 1
 
@@ -768,6 +808,8 @@ def create_frontend_scaffold(run_id: str) -> dict:
 
     try:
         workspace = CodingWorkspace(run_id)
+        if missing_scaffold_pages(workspace.path) and wordpress.theme_directories(workspace.path):
+            raise HTTPException(409, "This workspace contains a WordPress theme. Select Verify WordPress theme.")
         created_files = bootstrap_frontend(workspace)
     except (ValueError, WorkspaceError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
