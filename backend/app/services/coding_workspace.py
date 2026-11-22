@@ -68,10 +68,13 @@ class CodingWorkspace:
             raise WorkspaceError("Generated file path escaped the run workspace.")
         return target
 
-    def inspect(self) -> list[dict[str, Any]]:
+    def inspect(self, *, priority_filenames: set[str] | None = None) -> list[dict[str, Any]]:
         files: list[dict[str, Any]] = []
         used_bytes = 0
-        for path in sorted(self.path.rglob("*")):
+        paths = sorted(self.path.rglob("*"))
+        if priority_filenames:
+            paths.sort(key=lambda p: p.name not in priority_filenames)
+        for path in paths:
             if not path.is_file() or path.is_symlink():
                 continue
             relative = path.relative_to(self.path)
@@ -87,6 +90,8 @@ class CodingWorkspace:
                 continue
             encoded = content.encode("utf-8")
             if used_bytes + len(encoded) > MAX_CONTEXT_BYTES:
+                if priority_filenames:
+                    continue
                 break
             used_bytes += len(encoded)
             files.append({

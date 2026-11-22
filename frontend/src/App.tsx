@@ -48,7 +48,7 @@ type Architecture = {
 }
 type CodingTask = { jira_task_key: string; summary: string; status: string; implementation_summary?: string }
 type VerificationCheck = { name: string; kind: string; status: string; command?: string[] | null; duration_ms?: number; summary?: string; output?: string }
-type AcceptanceAssessment = { jira_task_key: string; criterion: string; status: string; evidence_paths: string[]; explanation: string }
+type AcceptanceAssessment = { jira_task_key: string; criterion: string; status: string; evidence_paths: string[]; evidence_checks?: string[]; explanation: string }
 type PendingAction = {
   kind: 'clarification' | 'requirements_approval' | 'retry_design' | 'design_approval' | 'jira_plan_approval' | 'architecture_approval'
   questions?: Clarification[]
@@ -72,7 +72,8 @@ type Run = {
   retry_counts?: { coding?: number; coding_recoveries?: number; verification?: number }
   test_results?: { status: string; checks: VerificationCheck[] }
   acceptance_criteria_results?: AcceptanceAssessment[]
-  verification_results?: { status: string; criteria_review_status?: string; criteria_review_reason?: string; frontend_bootstrap_available?: boolean }
+  acceptance_evidence_action?: { source_criteria_count: number } | null
+  verification_results?: { status: string; source_evidence_note?: string; criteria_review_status?: string; criteria_review_reason?: string; frontend_bootstrap_available?: boolean }
   verification_activity?: string | null
   verification_after_setup?: boolean
   wordpress_setup?: { themes: string[]; ready: boolean; first_check: boolean; dependency_recheck?: boolean; order_check_pending?: boolean; install_command: string } | null
@@ -113,7 +114,7 @@ export default function App() {
   const [feedback, setFeedback] = useState('')
   const [submitting, setBusy] = useState(false)
   const verificationPanel = useRef<HTMLElement>(null)
-  const [verificationAction, setVerificationAction] = useState<'verify' | 'setup' | null>(null)
+  const [verificationAction, setVerificationAction] = useState<'verify' | 'setup' | 'evidence' | null>(null)
   const [step, setStep] = useState<string | null>(null)
   const busy = submitting || Boolean(run?.verification_activity)
   const verifying = verificationAction === 'verify' || Boolean(run?.verification_activity)
@@ -351,6 +352,21 @@ export default function App() {
     }
   }
 
+  async function updateEvidence() {
+    if (!run || busy) return
+    setVerificationAction('evidence')
+    setBusy(true)
+    setError('')
+    try {
+      setRun(await request<Run>(`/api/runs/${run.run_id}/verification/evidence`, { method: 'POST' }))
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not update acceptance evidence')
+    } finally {
+      setVerificationAction(null)
+      setBusy(false)
+    }
+  }
+
   async function createFrontendScaffold() {
     if (!run) return
     setVerificationAction('setup')
@@ -574,7 +590,14 @@ npm install`}</pre>
             {check.output && <pre>{check.output}</pre>}
           </details>)}
           <h3>Jira acceptance criteria</h3>
+          {run.acceptance_evidence_action && <div className="requirement-list">
+            <p>Use the checks recorded for this run.{run.acceptance_evidence_action.source_criteria_count > 0 &&
+              ` One model call will check current workspace files for ${run.acceptance_evidence_action.source_criteria_count} criteria with missing citations.`}</p>
+            <button className="secondary-button" disabled={busy} onClick={updateEvidence}>{verificationAction === 'evidence' ? 'Updating evidence…' : 'Update acceptance evidence'}</button>
+          </div>}
+          {run.verification_results.source_evidence_note && <p role="status">{run.verification_results.source_evidence_note}</p>}
           {run.acceptance_criteria_results?.length ? run.acceptance_criteria_results.map((item, index) => <div className="requirement-list" key={`${item.jira_task_key}-${index}`}>
+            {Boolean(item.evidence_checks?.length) && <small>Runtime evidence · {item.evidence_checks?.join(', ')}</small>}
             <strong><code>{item.jira_task_key}</code> · {item.status.replaceAll('_', ' ')}</strong><p>{item.criterion}</p><small>{item.explanation}</small>{item.evidence_paths.length > 0 && <p>Evidence: {item.evidence_paths.map(path => <code key={path}>{path} </code>)}</p>}
           </div>) : <p>No Jira acceptance criteria were available for automated review.</p>}
           {run.verification_results.criteria_review_reason && <p>{run.verification_results.criteria_review_reason}</p>}

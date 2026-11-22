@@ -11,6 +11,7 @@ from langgraph.types import RetryPolicy, interrupt
 
 from app.config import settings
 from app.services import verification_activity
+from app.services.acceptance_evidence import link_runtime_evidence, verification_status
 from app.services.architecture_generator import ArchitectureGenerator, get_architecture_generator
 from app.services.code_retrieval import CodeRetriever
 from app.services.coding_agent import CodingAgent, get_coding_agent
@@ -616,14 +617,8 @@ def build_graph(
             checks=test_report["checks"],
             design=state.get("design_spec", {}),
         )
-        assessments = criteria_report.get("assessments", [])
-        criteria_statuses = {item.get("status") for item in assessments}
-        if test_report["status"] == "failed" or "not_met" in criteria_statuses:
-            overall = "failed"
-        elif test_report["status"] == "blocked" or criteria_report.get("status") != "reviewed" or "unclear" in criteria_statuses:
-            overall = "needs_human"
-        else:
-            overall = "passed"
+        assessments = link_runtime_evidence(criteria_report.get("assessments", []), test_report["checks"])
+        overall = verification_status(test_report["status"], criteria_report.get("status"), assessments)
         return {
             "current_stage": "verification",
             "status": "completed",

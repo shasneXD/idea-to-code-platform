@@ -20,9 +20,15 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import settings
 from app.services import verification_activity, wordpress
+from app.services.acceptance_evidence import (
+    link_runtime_evidence,
+    missing_source_rows,
+    verification_status,
+)
 from app.services.coding_workspace import CodingWorkspace, WorkspaceError
 from app.services.design_generator import DesignSchemaError
 from app.services.frontend_scaffold import bootstrap_frontend, missing_scaffold_pages
+from app.services.verification import AcceptanceReviewer
 from app.workflow.graph import build_graph
 from app.workflow.state import ApprovalRecord, WorkflowEvent, WorkflowState
 
@@ -231,6 +237,7 @@ def _run_response(run_id: str) -> dict:
     return {
         **snapshot.values,
         **({"verification_results": report} if report else {}),
+        "acceptance_evidence_action": _evidence_action(snapshot.values),
         "wordpress_setup": _wordpress_setup(run_id, snapshot.values),
         "next_nodes": list(snapshot.next),
         "verification_activity": verification_activity.current(run_id),
@@ -808,6 +815,58 @@ def start_verification(run_id: str) -> dict:
 def retry_verification(run_id: str) -> dict:
     """Re-run checks after a human has inspected or changed the workspace."""
     return _run_verification(run_id, retry=True)
+
+
+def _evidence_action(state: dict) -> dict | None:
+    report = state.get("verification_results") or {}
+    if not report or state.get("current_stage") != "verification" or state.get("status") != "completed":
+        return None
+    rows = state.get("acceptance_criteria_results", [])
+    linked = link_runtime_evidence(rows, state.get("test_results", {}).get("checks", []))
+    sources = missing_source_rows(linked) if not report.get("source_evidence_reviewed_at") else []
+    can_review = bool(sources and settings.openai_api_key)
+    if rows == linked and not can_review:
+        return None
+    return {"source_criteria_count": len(sources) if can_review else 0}
+
+
+@app.post("/api/runs/{run_id}/verification/evidence")
+def update_acceptance_evidence(run_id: str) -> dict:
+    config = _thread_config(run_id)
+    try:
+        with verification_activity.track(run_id):
+            snapshot = graph.get_state(config)
+            state = snapshot.values
+            if not state:
+                raise HTTPException(404, "Run not found")
+            if state.get("current_stage") != "verification" or state.get("status") != "completed" or snapshot.next:
+                raise HTTPException(409, "A completed verification report is required")
+            action = _evidence_action(state)
+            if action:
+                tests = state["test_results"]
+                report = dict(state["verification_results"])
+                rows = link_runtime_evidence(state["acceptance_criteria_results"], tests["checks"])
+                now = datetime.now(UTC).isoformat()
+                if action["source_criteria_count"]:
+                    verification_activity.report(run_id, "Reviewing missing source citations")
+                    review = AcceptanceReviewer().review_missing_sources(
+                        run_id=run_id, tasks=state.get("coding_tasks", []), rows=missing_source_rows(rows),
+                        checks=tests["checks"], design=state.get("design_spec"),
+                    )
+                    if review.get("status") == "reviewed":
+                        replacements = {(r["jira_task_key"], r["criterion"]): r for r in review["assessments"]}
+                        rows = [replacements.get((r["jira_task_key"], r["criterion"]), r) for r in rows]
+                        report["source_evidence_reviewed_at"] = now
+                        report.pop("source_evidence_note", None)
+                    else:
+                        report["source_evidence_note"] = review.get("reason") or "Source review was incomplete. The prior source assessments are available."
+                report["status"] = verification_status(tests["status"], report.get("criteria_review_status"), rows)
+                report["evidence_updated_at"] = now
+                graph.update_state(config, {"verification_results": report, "acceptance_criteria_results": rows},
+                                   as_node="verify_generated_code")
+    except verification_activity.VerificationBusy as exc:
+        raise HTTPException(409, "Verification is already running for this run") from exc
+    return _run_response(run_id)
 
 
 @app.post("/api/runs/{run_id}/verification/frontend-scaffold")

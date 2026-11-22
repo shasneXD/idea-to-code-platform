@@ -509,3 +509,87 @@ def test_local_shop_checks_do_not_confirm_external_outcomes(monkeypatch):
     review = AcceptanceReviewer().review(tasks=[{"jira_task_key": "SHOP-1", "acceptance_criteria": criteria}],
                                         files=[{"path": "style.css"}], checks=checks)
     assert [a["status"] for a in review["assessments"]] == ["unclear", "unclear", "unclear", "met"]
+
+
+@pytest.mark.parametrize("api_enabled", [False, True])
+def test_update_saved_acceptance_evidence_survives_restart_without_retesting(tmp_path, monkeypatch, api_enabled):
+    from app.services import wordpress
+    from app.services.acceptance_evidence import MISSING_SOURCE
+    from app.services.verification import AcceptanceReview, CriterionAssessment
+
+    root = tmp_path / "workspaces"
+    monkeypatch.setattr(main.settings, "checkpoint_backend", "sqlite")
+    monkeypatch.setattr(main.settings, "checkpoint_sqlite_path", str(tmp_path / "checkpoints.sqlite"))
+    monkeypatch.setattr(main.settings, "coding_workspace_root", str(root))
+    monkeypatch.setattr(main.settings, "openai_api_key", None)
+    run_id = "saved-evidence-run"
+    workspace = CodingWorkspace(run_id, root)
+    css = "wp-content/themes/candle-shop-theme/style.css"
+    workspace.write_files([{"path": css, "content": "body { color: #4B2E2B; }", "purpose": "styles"}])
+    checks = [{"name": wordpress.COMMERCE_CHECK, "kind": "integration", "status": "passed", "exit_code": 0,
+               "summary": "Order and stock passed.", "duration_ms": 8200}]
+    titles = ["Stock updates correctly after test order", "Cart updates quantities and totals correctly",
+              "Guest checkout places order without account", "Site background and text colors match design",
+              "Email received after order placement with correct info"]
+    rows = [{"jira_task_key": "STORE-1", "criterion": title, "evidence_paths": [], "status": "unclear",
+             "explanation": MISSING_SOURCE + " style.css applies the colors." if i < 4 else "Check a test inbox."}
+            for i, title in enumerate(titles)]
+    tasks = [{"jira_task_key": "STORE-1", "acceptance_criteria": titles}]
+    calls = []
+    def parse(**kwargs):
+        calls.append(kwargs)
+        inputs = json.loads(kwargs["input"][1]["content"])
+        assert inputs["tasks"][0]["acceptance_criteria"] == [titles[3]]
+        assert {f["path"] for f in inputs["files"]} == {css}
+        return SimpleNamespace(output_parsed=AcceptanceReview(assessments=[
+            CriterionAssessment(jira_task_key="STORE-1", criterion=titles[3], evidence_paths=["style.css"],
+                                status="met", explanation="The body color matches.")
+        ]))
+    monkeypatch.setattr("openai.OpenAI", lambda **kw: SimpleNamespace(responses=SimpleNamespace(parse=parse)))
+    monkeypatch.setattr(VerificationRunner, "run", lambda *args: pytest.fail("Should reuse the stored checks"))
+    base = f"/api/runs/{run_id}"
+    with TestClient(main.app) as client:
+        monkeypatch.setattr(main.settings, "openai_api_key", "fixture" if api_enabled else None)
+        main.graph.update_state(main._thread_config(run_id), {
+            "run_id": run_id, "status": "completed", "current_stage": "verification", "coding_tasks": tasks,
+            "requirements_approved": True, "design_approved": True, "retry_counts": {"verification": 2},
+            "verification_results": {"status": "needs_human", "criteria_review_status": "reviewed"},
+            "test_results": {"status": "passed", "checks": checks}, "acceptance_criteria_results": rows,
+        }, as_node="verify_generated_code")
+        assert client.get(base).json()["acceptance_evidence_action"]["source_criteria_count"] == int(api_enabled)
+        response = client.post(base + "/verification/evidence")
+        assert response.status_code == 200, response.text
+        updated = response.json()
+        result = updated["acceptance_criteria_results"]
+        assert [r["status"] for r in result] == ["met", "met", "unclear", "met" if api_enabled else "unclear", "unclear"]
+        assert result[0]["evidence_checks"] == result[1]["evidence_checks"] == result[2]["evidence_checks"] == [wordpress.COMMERCE_CHECK]
+        assert result[3]["evidence_paths"] == ([css] if api_enabled else [])
+        assert result[4] == rows[4]
+        assert updated["test_results"]["checks"] == checks and updated["retry_counts"] == {"verification": 2}
+        assert updated["requirements_approved"] and updated["design_approved"]
+        assert updated["verification_results"]["status"] == "needs_human"
+        monkeypatch.setattr(main.settings, "openai_api_key", None)
+    with TestClient(main.app) as client:
+        monkeypatch.setattr(main.settings, "openai_api_key", "fixture" if api_enabled else None)
+        restored = client.get(base).json()
+        assert restored["acceptance_evidence_action"] is None
+        assert client.post(base + "/verification/evidence").json()["acceptance_criteria_results"] == result
+        assert len(calls) == int(api_enabled)
+        monkeypatch.setattr(main.settings, "openai_api_key", None)
+
+
+def test_only_unambiguous_source_and_successful_matching_check_count_as_evidence():
+    from app.services import wordpress
+    from app.services.acceptance_evidence import link_runtime_evidence, resolve_source_paths
+
+    paths = {"a/style.css", "b/style.css", "b/buttons.css"}
+    assert resolve_source_paths(["style.css", "../buttons.css"], paths) == ([], False)
+    assert resolve_source_paths(["./a/style.css", "buttons.css", "b/buttons.css"], paths) == (["a/style.css", "b/buttons.css"], True)
+    assert resolve_source_paths(["wrong/buttons.css", "/b/buttons.css"], paths) == ([], False)
+    rows = [{"criterion": "Stock updates correctly after test order", "status": "unclear"}]
+    for status, code, kind in [("failed", 1, "integration"), ("passed", None, "integration"), ("passed", 0, "smoke")]:
+        check = {"name": wordpress.COMMERCE_CHECK, "kind": kind, "status": status, "exit_code": code}
+        assert link_runtime_evidence(rows, [check]) == rows
+    browser = [{"criterion": "Browser checkout updates quantities and totals correctly", "status": "unclear"}]
+    check = {"name": wordpress.COMMERCE_CHECK, "kind": "integration", "status": "passed", "exit_code": 0}
+    assert link_runtime_evidence(browser, [check]) == browser
