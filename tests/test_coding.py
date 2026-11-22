@@ -105,6 +105,46 @@ def test_qdrant_retriever_returns_code_context_and_editable_file(tmp_path: Path)
     assert result["context_files"][0]["complete_file_content"] == "export const catalog = [];"
 
 
+def test_retriever_adds_full_existing_edit_target_to_context() -> None:
+    files = [
+        {"path": "src/a.ts", "content": "export const a = 1;", "sha256": "a"},
+        {"path": "src/z.ts", "content": "export const z = 1;", "sha256": "z"},
+    ]
+    initial = {
+        "context_files": [
+            {
+                "path": "src/a.ts",
+                "score": 0.9,
+                "start_line": 1,
+                "end_line": 1,
+                "retrieved_snippet": files[0]["content"],
+                "complete_file_content": files[0]["content"],
+                "editable": True,
+            }
+        ],
+        "sources": [],
+        "indexed_chunks": 2,
+        "retrieval": "qdrant-fastembed",
+    }
+
+    expanded = CodeRetriever.include_existing_edit_targets(result=initial, files=files, paths={"src/z.ts"})
+    target = next(item for item in expanded["context_files"] if item["path"] == "src/z.ts")
+
+    assert target["editable"] is True
+    assert target["complete_file_content"] == "export const z = 1;"
+    assert any(item["path"] == "src/z.ts" for item in expanded["sources"])
+
+
+def test_retriever_refuses_to_expand_context_past_safe_file_size() -> None:
+    target_content = "x" * 12_001
+    with pytest.raises(ValueError, match="too large"):
+        CodeRetriever.include_existing_edit_targets(
+            result={"context_files": [], "sources": []},
+            files=[{"path": "src/large.ts", "content": target_content, "sha256": "large"}],
+            paths={"src/large.ts"},
+        )
+
+
 def _plan() -> JiraPlan:
     return JiraPlan(
         epic_summary="Build a flower storefront",
@@ -201,6 +241,33 @@ class _CodingAgent:
         )
 
 
+class _RepairingCodingAgent:
+    def __init__(self) -> None:
+        self.calls: list[list[dict]] = []
+
+    def implement_task(self, *, task, architecture, current_files):
+        self.calls.append(current_files)
+        if len(self.calls) == 1:
+            return (
+                TaskCodeChange(
+                    summary="Update the existing secondary file",
+                    files=[GeneratedFile(path="src/z.ts", content="export const z = 2;", purpose="Update z")],
+                ),
+                {"model": "test-model", "duration_ms": 1, "input_tokens": 2, "output_tokens": 2},
+            )
+        target = next(item for item in current_files if item["path"] == "src/z.ts")
+        assert target["editable"] is True
+        assert target["complete_file_content"] == "export const z = 1;"
+        assert task.get("context_repair_feedback")
+        return (
+            TaskCodeChange(
+                summary="Update the existing secondary file with retrieved context",
+                files=[GeneratedFile(path="src/z.ts", content="export const z = 2;", purpose="Update z")],
+            ),
+            {"model": "test-model", "duration_ms": 1, "input_tokens": 3, "output_tokens": 3},
+        )
+
+
 class _Retriever:
     def retrieve(self, *, run_id, task, architecture, files):
         sources = []
@@ -279,3 +346,79 @@ def test_graph_approves_architecture_then_implements_tasks_sequentially(tmp_path
     assert coder.calls[1][0]["complete_file_content"] == "// task 1\n"
     workspace_file = tmp_path / "workspace" / run_id / "src" / "app.ts"
     assert workspace_file.read_text(encoding="utf-8") == "// task 2\n"
+
+
+def test_graph_retrieves_existing_file_before_allowing_its_update(tmp_path: Path) -> None:
+    coder = _RepairingCodingAgent()
+    full_plan = _plan()
+    one_story = full_plan.stories[0].model_copy(update={"tasks": full_plan.stories[0].tasks[:1]})
+    one_task_plan = full_plan.model_copy(update={"stories": [one_story]})
+
+    class SingleTaskJiraClient:
+        def create_plan(self, *, run_id: str, plan: JiraPlan) -> dict:
+            return {
+                "project_key": "FLOWER",
+                "run_label": "i2c-single-task-test",
+                "epic": {"key": "FLOWER-1", "summary": plan.epic_summary},
+                "stories": [
+                    {
+                        "key": "FLOWER-2",
+                        "summary": plan.stories[0].summary,
+                        "tasks": [
+                            {"key": "FLOWER-3", "summary": plan.stories[0].tasks[0].summary},
+                        ],
+                    }
+                ],
+                "issue_count": 3,
+                "jira_base_url": "https://example.atlassian.net",
+            }
+
+    def workspace_factory(run_id: str) -> CodingWorkspace:
+        workspace = CodingWorkspace(run_id, tmp_path / "workspace")
+        if not workspace.inspect():
+            workspace.write_files(
+                [
+                    {"path": "src/a.ts", "content": "export const a = 1;", "purpose": "A"},
+                    {"path": "src/z.ts", "content": "export const z = 1;", "purpose": "Z"},
+                ]
+            )
+        return workspace
+
+    graph = build_graph(
+        checkpointer=MemorySaver(),
+        requirements_generator=_NoopRequirements(),
+        design_generator=_NoopDesign(),
+        jira_plan_generator=_NoopJiraPlanGenerator(),
+        jira_client_factory=SingleTaskJiraClient,
+        architecture_generator=_Architect(),
+        coding_agent=coder,
+        coding_workspace_factory=workspace_factory,
+        code_retriever=_Retriever(),
+    )
+    run_id = "rag-repair-run"
+    config = {"configurable": {"thread_id": run_id}}
+    graph.update_state(
+        config,
+        {
+            "run_id": run_id,
+            "idea": "Create a flower shop website",
+            "requirements": {"functional_requirements": ["Browse flowers"]},
+            "design_spec": {"summary": "A floral shop"},
+            "jira_plan": one_task_plan.model_dump(mode="json"),
+            "jira_plan_decision": "approved",
+            "jira_plan_approved": True,
+            "approval_requests": [],
+            "errors": [],
+            "events": [],
+            "retry_counts": {},
+        },
+        as_node="approve_jira_plan",
+    )
+    graph.invoke(None, config=config)
+    graph.invoke(Command(resume={"decision": "approved", "feedback": "", "actor": "test"}), config=config)
+
+    result = graph.get_state(config).values
+    updated_file = tmp_path / "workspace" / run_id / "src" / "z.ts"
+    assert result["status"] == "completed"
+    assert len(coder.calls) == 2
+    assert updated_file.read_text(encoding="utf-8") == "export const z = 2;"
