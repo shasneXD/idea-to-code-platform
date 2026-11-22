@@ -41,3 +41,6 @@ testpaths = ["../tests"]
 line-length = 100
 target-version = "py312"
 
+
+[tool.setuptools.package-data]
+"app.services" = ["wordpress_preview.cjs"]

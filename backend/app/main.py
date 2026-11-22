@@ -19,7 +19,7 @@ from langgraph.types import Command
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import settings
-from app.services import verification_activity, wordpress
+from app.services import verification_activity, wordpress, wordpress_preview
 from app.services.acceptance_evidence import (
     link_runtime_evidence,
     missing_source_rows,
@@ -703,6 +703,8 @@ def _wordpress_setup(run_id: str, state: dict) -> dict | None:
         "themes": [p.name for p in themes],
         "ready": wordpress.playground_cli(root).is_file(),
         "install_command": shlex.join(command),
+        "local_preview_available": len(themes) == 1 and previous.get("status") == "passed"
+            and os.getenv("IDEA_TO_CODE_COMPOSE") != "1" and state.get("status") == "completed",
         "first_check": dependency_recheck or order_check_pending or (
             not previous.get("command") and not retries.get("wordpress_setup") and not retries.get("woocommerce_setup")
         ),
@@ -864,6 +866,28 @@ def update_acceptance_evidence(run_id: str) -> dict:
                 report["evidence_updated_at"] = now
                 graph.update_state(config, {"verification_results": report, "acceptance_criteria_results": rows},
                                    as_node="verify_generated_code")
+    except verification_activity.VerificationBusy as exc:
+        raise HTTPException(409, "Verification is already running for this run") from exc
+    return _run_response(run_id)
+
+
+@app.post("/api/runs/{run_id}/verification/local-preview")
+def verify_local_preview(run_id: str) -> dict:
+    config = _thread_config(run_id)
+    try:
+        with verification_activity.track(run_id):
+            snapshot = graph.get_state(config)
+            if not snapshot.values:
+                raise HTTPException(404, "Run not found")
+            setup = _wordpress_setup(run_id, snapshot.values)
+            if not setup or not setup["local_preview_available"] or snapshot.next:
+                raise HTTPException(409, "Verify the saved theme before checking its local preview.")
+            try:
+                proof = wordpress_preview.probe(run_id, setup["themes"])
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            report = {**snapshot.values["verification_results"], "local_preview": proof}
+            graph.update_state(config, {"verification_results": report}, as_node="verify_generated_code")
     except verification_activity.VerificationBusy as exc:
         raise HTTPException(409, "Verification is already running for this run") from exc
     return _run_response(run_id)

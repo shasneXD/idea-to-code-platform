@@ -84,19 +84,9 @@ def woocommerce_package(tools: Path) -> Path:
     return package
 
 
-def prepare_blueprint(themes: list[Path], scratch: Path, *, woocommerce_zip: Path | None = None) -> Path:
-    """Bundle regular theme files. Playground receives no host directory mounts."""
-    steps = [{"step": "defineWpConfigConsts", "consts": {"WP_DISABLE_FATAL_ERROR_HANDLER": True}}]
-    if woocommerce_zip:
-        shutil.copyfile(woocommerce_zip, scratch / "woocommerce.zip")
-        steps.append({"step": "installPlugin", "pluginData": {"resource": "bundled", "path": "woocommerce.zip"},
-                      "options": {"activate": True}})
-        steps.append({"step": "runPHP", "code": """<?php
-require '/wordpress/wp-load.php';
-if (!class_exists('WooCommerce')) throw new RuntimeException('WooCommerce activation failed.');
-WC_Install::create_pages();
-if (wc_get_page_id('shop') <= 0) throw new RuntimeException('WooCommerce did not create the shop page.');
-"""})
+def bundle_themes(themes: list[Path], scratch: Path) -> list[str]:
+    """Package only the generated theme files for the isolated runtime."""
+    archives = []
     size = 0
     count = 0
     for index, theme in enumerate(themes):
@@ -115,6 +105,24 @@ if (wc_get_page_id('shop') <= 0) throw new RuntimeException('WooCommerce did not
                     if count > 2000 or size > 32 * 1024 * 1024:
                         raise ValueError("The theme exceeds the smoke test limit of 2000 files or 32 MiB.")
                     bundle.write(path, theme.name + "/" + path.relative_to(theme).as_posix())
+        archives.append(archive)
+    return archives
+
+
+def prepare_blueprint(themes: list[Path], scratch: Path, *, woocommerce_zip: Path | None = None) -> Path:
+    """Bundle regular theme files. Playground receives no host directory mounts."""
+    steps = [{"step": "defineWpConfigConsts", "consts": {"WP_DISABLE_FATAL_ERROR_HANDLER": True}}]
+    if woocommerce_zip:
+        shutil.copyfile(woocommerce_zip, scratch / "woocommerce.zip")
+        steps.append({"step": "installPlugin", "pluginData": {"resource": "bundled", "path": "woocommerce.zip"},
+                      "options": {"activate": True}})
+        steps.append({"step": "runPHP", "code": """<?php
+require '/wordpress/wp-load.php';
+if (!class_exists('WooCommerce')) throw new RuntimeException('WooCommerce activation failed.');
+WC_Install::create_pages();
+if (wc_get_page_id('shop') <= 0) throw new RuntimeException('WooCommerce did not create the shop page.');
+"""})
+    for theme, archive in zip(themes, bundle_themes(themes, scratch), strict=True):
         steps.append({"step": "installTheme", "themeData": {"resource": "bundled", "path": archive},
                       "options": {"activate": False, "targetFolderName": theme.name}})
     # Record that the front-page request actually rendered the selected template.

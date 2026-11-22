@@ -73,10 +73,10 @@ type Run = {
   test_results?: { status: string; checks: VerificationCheck[] }
   acceptance_criteria_results?: AcceptanceAssessment[]
   acceptance_evidence_action?: { source_criteria_count: number } | null
-  verification_results?: { status: string; source_evidence_note?: string; criteria_review_status?: string; criteria_review_reason?: string; frontend_bootstrap_available?: boolean }
+  verification_results?: { status: string; local_preview?: { verified_at: string; url: string; theme: string }; source_evidence_note?: string; criteria_review_status?: string; criteria_review_reason?: string; frontend_bootstrap_available?: boolean }
   verification_activity?: string | null
   verification_after_setup?: boolean
-  wordpress_setup?: { themes: string[]; ready: boolean; first_check: boolean; dependency_recheck?: boolean; order_check_pending?: boolean; install_command: string } | null
+  wordpress_setup?: { themes: string[]; local_preview_available?: boolean; ready: boolean; first_check: boolean; dependency_recheck?: boolean; order_check_pending?: boolean; install_command: string } | null
   frontend_setup_path?: string
   coding_workspace_path?: string
   coding_results?: {
@@ -114,7 +114,7 @@ export default function App() {
   const [feedback, setFeedback] = useState('')
   const [submitting, setBusy] = useState(false)
   const verificationPanel = useRef<HTMLElement>(null)
-  const [verificationAction, setVerificationAction] = useState<'verify' | 'setup' | 'evidence' | null>(null)
+  const [verificationAction, setVerificationAction] = useState<'verify' | 'setup' | 'evidence' | 'preview' | null>(null)
   const [step, setStep] = useState<string | null>(null)
   const busy = submitting || Boolean(run?.verification_activity)
   const verifying = verificationAction === 'verify' || Boolean(run?.verification_activity)
@@ -352,13 +352,14 @@ export default function App() {
     }
   }
 
-  async function updateEvidence() {
+  async function updateEvidence(action: 'evidence' | 'preview') {
     if (!run || busy) return
-    setVerificationAction('evidence')
+    setVerificationAction(action)
     setBusy(true)
     setError('')
     try {
-      setRun(await request<Run>(`/api/runs/${run.run_id}/verification/evidence`, { method: 'POST' }))
+      const path = action === 'preview' ? 'local-preview' : 'evidence'
+      setRun(await request<Run>(`/api/runs/${run.run_id}/verification/${path}`, { method: 'POST' }))
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not update acceptance evidence')
     } finally {
@@ -582,6 +583,19 @@ npm install`}</pre>
             {run.verification_results.status !== 'passed' && (run.wordpress_setup.first_check || (run.retry_counts?.verification ?? 0) < 2) &&
               <button className="action-button" disabled={busy} onClick={() => runVerification(true)}>{verifying ? (step || 'Verifying theme…') : run.wordpress_setup.order_check_pending ? 'Verify cart and stock' : 'Verify WordPress theme'}</button>}
           </div>}
+          {run.wordpress_setup?.local_preview_available && <div className="requirement-list">
+            <strong>Local storefront preview</strong>
+            <p>In a new terminal at the platform repository root, run the command below. Keep it open while browsing the temporary shop.</p>
+            <pre>{`PYTHONPATH=backend ./backend/.venv/bin/python -m app.services.wordpress_preview ${run.run_id}`}</pre>
+            <button className="secondary-button" disabled={busy} onClick={() => updateEvidence('preview')}>
+              {verificationAction === 'preview' ? 'Checking home page…' : 'Verify local preview'}
+            </button>
+            {run.verification_results.local_preview && <p>
+              <a href={run.verification_results.local_preview.url} target="_blank" rel="noreferrer">Open local storefront ↗</a>
+              {' · Last verified '}{new Date(run.verification_results.local_preview.verified_at).toLocaleString()}
+            </p>}
+            <p>The hosted preview, checkout, and email delivery require separate checks.</p>
+          </div>}
           <h3>Test and build checks</h3>
           {run.test_results?.checks.map((check, index) => <details className="requirement-list verification-check" key={`${check.name}-${index}`}>
             <summary><strong>{check.name}</strong><span className={`verification-status ${check.status}`}>{check.status}</span><small>{check.summary}</small></summary>
@@ -593,7 +607,7 @@ npm install`}</pre>
           {run.acceptance_evidence_action && <div className="requirement-list">
             <p>Use the checks recorded for this run.{run.acceptance_evidence_action.source_criteria_count > 0 &&
               ` One model call will check current workspace files for ${run.acceptance_evidence_action.source_criteria_count} criteria with missing citations.`}</p>
-            <button className="secondary-button" disabled={busy} onClick={updateEvidence}>{verificationAction === 'evidence' ? 'Updating evidence…' : 'Update acceptance evidence'}</button>
+            <button className="secondary-button" disabled={busy} onClick={() => updateEvidence('evidence')}>{verificationAction === 'evidence' ? 'Updating evidence…' : 'Update acceptance evidence'}</button>
           </div>}
           {run.verification_results.source_evidence_note && <p role="status">{run.verification_results.source_evidence_note}</p>}
           {run.acceptance_criteria_results?.length ? run.acceptance_criteria_results.map((item, index) => <div className="requirement-list" key={`${item.jira_task_key}-${index}`}>
