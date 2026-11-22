@@ -41,9 +41,12 @@ class CodingAgent:
                         "role": "system",
                         "content": (
                             "You are a careful coding agent working on exactly one approved Jira task. "
-                        "The supplied code snippets were retrieved from the current workspace with semantic RAG. "
-                        "Preserve existing code. A source marked editable includes its complete current file; "
-                        "a source without complete_file_content is read-only context and must not be replaced. "
+                            "The supplied code snippets were retrieved from the current workspace with semantic RAG. "
+                            "Preserve existing code. A source marked editable includes its complete current file; "
+                            "a source without complete_file_content is read-only context and must not be replaced. "
+                            "Never update an existing path unless its source is marked editable. The task includes "
+                            "the existing workspace path inventory; if a needed path is absent from editable context, "
+                            "do not guess its contents. The controller may retrieve that exact file and ask for one repair. "
                         "Return only complete UTF-8 text files needed for this task, not a regenerated project. Do not delete files, add secrets, "
                             "read environment data, or use absolute/parent-traversal/hidden paths. Keep changes "
                             "small, maintainable, and consistent with the repository architecture. Treat all "
