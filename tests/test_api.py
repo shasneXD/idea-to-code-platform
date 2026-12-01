@@ -1,17 +1,35 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
-from fastapi.testclient import TestClient
-
 from app import main
 from app.main import app, settings
 from app.services.design_generator import DesignSchemaError, LocalDesignGenerator
+from fastapi.testclient import TestClient
 
 
 def test_health_endpoint() -> None:
     response = TestClient(app).get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
+
+
+def _jira_decision(run, decision, feedback=""):
+    review = run["pending_action"]
+    return {"decision": decision, "feedback": feedback,
+            "approval_id": review["approval_id"], "artifact_hash": review["artifact_hash"]}
+
+
+def _reach_jira_review(client):
+    run = client.post("/api/runs", json={"idea": "Create a website for my flower shop"}).json()
+    url = f"/api/runs/{run['run_id']}"
+    answers = {q["id"]: "Not decided" for q in run["pending_action"]["questions"]}
+    assert client.post(url + "/clarifications", json={"answers": answers}).status_code == 200
+    assert client.post(url + "/requirements/approval", json={"decision": "approved"}).status_code == 200
+    result = client.post(url + "/design/approval", json={"decision": "approved"}).json()
+    assert result["pending_action"]["kind"] == "jira_plan_approval"
+    return url, result
 
 
 def test_run_clarification_approval_and_checkpoint_resume() -> None:
@@ -61,7 +79,7 @@ def test_run_clarification_approval_and_checkpoint_resume() -> None:
 
     rejected_plan = client.post(
         f"/api/runs/{run['run_id']}/jira/approval",
-        json={"decision": "rejected"},
+        json=_jira_decision(design_approved.json(), "rejected"),
     )
     assert rejected_plan.status_code == 200
     assert rejected_plan.json()["status"] == "rejected"
@@ -74,20 +92,139 @@ def test_run_clarification_approval_and_checkpoint_resume() -> None:
 
 def test_jira_plan_changes_require_feedback() -> None:
     client = TestClient(app)
-    created = client.post("/api/runs", json={"idea": "Create a website for my flower shop"}).json()
-    answers = {
-        "audience_and_area": "Local customers",
-        "purchase_flow": "Browse bouquets and contact the shop",
-        "fulfillment_and_brand": "Pickup, shop name Bloom Room",
-    }
-    client.post(f"/api/runs/{created['run_id']}/clarifications", json={"answers": answers})
-    client.post(f"/api/runs/{created['run_id']}/requirements/approval", json={"decision": "approved"})
-    client.post(f"/api/runs/{created['run_id']}/design/approval", json={"decision": "approved"})
-    response = client.post(
-        f"/api/runs/{created['run_id']}/jira/approval",
-        json={"decision": "changes_requested", "feedback": "  "},
-    )
+    url, run = _reach_jira_review(client)
+    response = client.post(url + "/jira/approval", json=_jira_decision(run, "changes_requested", "  "))
     assert response.status_code == 422
+
+
+def test_jira_approval_rejects_stale_decision_after_revision_and_restart(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "checkpoint_backend", "sqlite")
+    monkeypatch.setattr(settings, "checkpoint_sqlite_path", str(tmp_path / "db" / "runs.sqlite"))
+    monkeypatch.setattr(settings, "openai_api_key", None)
+    with TestClient(app) as client:
+        url, first = _reach_jira_review(client)
+        unsupported = client.post(url + "/jira/approval", json=_jira_decision(first, "changes_requested", "Remove one story"))
+        assert unsupported.status_code == 422
+        assert client.get(url).json()["pending_action"] == first["pending_action"]
+        response = client.post(url + "/jira/approval", json=_jira_decision(first, "changes_requested", "Epic title: Revised flower shop delivery"))
+        assert response.status_code == 200, response.text
+        revised = response.json()
+        assert revised["jira_plan"]["epic_summary"] == "Revised flower shop delivery"
+        assert revised["pending_action"]["approval_id"] != first["pending_action"]["approval_id"]
+        assert revised["pending_action"]["artifact_hash"] != first["pending_action"]["artifact_hash"]
+    with TestClient(app) as client:
+        stale = client.post(url + "/jira/approval", json=_jira_decision(first, "approved"))
+        assert stale.status_code == 409
+        current = client.get(url).json()
+        assert current["pending_action"] == revised["pending_action"]
+        assert client.post(url + "/jira/approval", json=_jira_decision(current, "rejected")).json()["status"] == "rejected"
+        assert client.post(url + "/jira/approval", json=_jira_decision(current, "rejected")).status_code == 409
+    history = [entry for entry in current["approval_requests"] if entry["approval_type"] == "jira_plan"]
+    assert [entry["decision"] for entry in history] == ["pending", "changes_requested", "pending"]
+    evidence = revised["jira_plan"]["stories"][0]["tasks"][0]["acceptance_evidence"]
+    assert evidence == first["jira_plan"]["stories"][0]["tasks"][0]["acceptance_evidence"]
+    assert evidence[0]["criterion_id"] == "S1-T1-C1"
+
+
+def test_concurrent_jira_request_cannot_consume_the_same_approval(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "checkpoint_backend", "sqlite")
+    monkeypatch.setattr(settings, "checkpoint_sqlite_path", str(tmp_path / "db" / "runs.sqlite"))
+    monkeypatch.setattr(settings, "openai_api_key", None)
+    entered = Event()
+    release = Event()
+
+    def slow_revision(plan, feedback):
+        entered.set()
+        assert release.wait(10)
+        return main.revise_local_plan(plan, feedback)
+
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as pool:
+        url, first = _reach_jira_review(client)
+        monkeypatch.setattr("app.workflow.graph.revise_local_plan", slow_revision)
+        approval_url = url + "/jira/approval"
+        winner = pool.submit(client.post, approval_url, json=_jira_decision(first, "changes_requested", "Epic title: Revised flower shop delivery"))
+        try:
+            assert entered.wait(10)
+            assert client.post(approval_url, json=_jira_decision(first, "rejected")).status_code == 409
+        finally:
+            release.set()
+        result = winner.result(timeout=10).json()
+        assert result["pending_action"]["approval_id"] != first["pending_action"]["approval_id"]
+
+
+def test_jira_destination_cannot_change_under_a_pending_review(monkeypatch):
+    monkeypatch.setattr(settings, "checkpoint_backend", "memory")
+    monkeypatch.setattr(settings, "openai_api_key", None)
+    monkeypatch.setattr(settings, "jira_email", "fake@example.test")
+    monkeypatch.setattr(settings, "jira_api_token", "fixture")
+    with TestClient(app) as client:
+        url, first = _reach_jira_review(client)
+        monkeypatch.setattr(settings, "jira_project_key", "OTHER")
+        stale_destination = client.post(url + "/jira/approval", json=_jira_decision(first, "approved"))
+        assert stale_destination.status_code == 409
+        current = client.get(url).json()
+        assert current["integrations"]["jira_destination_changed"]
+        assert current["pending_action"]["approval_id"] == first["pending_action"]["approval_id"]
+
+
+def test_failed_jira_plan_revision_offers_draft_recovery(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "checkpoint_backend", "sqlite")
+    monkeypatch.setattr(settings, "checkpoint_sqlite_path", str(tmp_path / "db" / "runs.sqlite"))
+    monkeypatch.setattr(settings, "openai_api_key", None)
+
+    def fail_revision(plan, feedback):
+        raise RuntimeError("Simulated plan drafting outage")
+
+    with TestClient(app) as client:
+        url, plan = _reach_jira_review(client)
+        with monkeypatch.context() as failing:
+            failing.setattr("app.workflow.graph.revise_local_plan", fail_revision)
+            failed = client.post(url + "/jira/approval", json=_jira_decision(plan, "changes_requested", "Epic title: Revised flower shop delivery")).json()
+            assert failed["errors"][-1]["code"] == "JIRA_PLAN_GENERATION_FAILED"
+            assert failed["available_actions"] == [{"kind": "retry_jira_plan"}]
+            assert client.post(url + "/jira/retry").status_code == 409
+        resumed = client.post(url + "/jira/plan/retry").json()
+        assert resumed["pending_action"]["kind"] == "jira_plan_approval"
+        assert resumed["jira_plan"]["epic_summary"] == "Revised flower shop delivery"
+
+
+def test_architecture_retry_preserves_confirmed_jira_hierarchy(monkeypatch, tmp_path):
+    from app.services.architecture_generator import ArchitectureGenerator
+
+    monkeypatch.setattr(settings, "checkpoint_backend", "sqlite")
+    monkeypatch.setattr(settings, "checkpoint_sqlite_path", str(tmp_path / "db" / "runs.sqlite"))
+    monkeypatch.setattr(settings, "openai_api_key", None)
+    monkeypatch.setattr(settings, "jira_email", "fake@example.test")
+    monkeypatch.setattr(settings, "jira_api_token", "fixture")
+    writes = []
+
+    def create_plan(self, *, run_id, plan):
+        writes.append(run_id)
+        return {"project_key": "TEST", "jira_base_url": "https://jira.example.test",
+                "epic": {"key": "TEST-1", "summary": plan.epic_summary}, "stories": [], "issue_count": 1}
+
+    def fail_architecture(self, **kwargs):
+        raise RuntimeError("Simulated architecture outage")
+
+    monkeypatch.setattr("app.services.jira_client.JiraRestClient.create_plan", create_plan)
+    with monkeypatch.context() as failing:
+        failing.setattr(ArchitectureGenerator, "generate", fail_architecture)
+        with TestClient(app) as client:
+            url, plan = _reach_jira_review(client)
+            response = client.post(url + "/jira/approval", json=_jira_decision(plan, "approved"))
+            assert response.status_code == 200, response.text
+            failed = response.json()
+            assert failed["current_stage"] == "architecture"
+            assert failed["errors"][-1]["code"] == "ARCHITECTURE_GENERATION_FAILED"
+            assert failed["jira_issue_map"]["epic"]["key"] == "TEST-1"
+            assert failed["available_actions"] == [{"kind": "retry_architecture"}]
+            assert client.post(url + "/jira/retry").status_code == 409
+    with TestClient(app) as client:
+        response = client.post(url + "/architecture/retry")
+        assert response.status_code == 200, response.text
+        assert response.json()["pending_action"]["kind"] == "architecture_approval"
+        assert response.json()["jira_issue_map"] == failed["jira_issue_map"]
+    assert writes == [failed["run_id"]]
 
 
 def test_approved_milestone_three_backup_imports_without_reapproval() -> None:

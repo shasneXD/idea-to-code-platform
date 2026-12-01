@@ -1,10 +1,9 @@
-from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.types import Command
-
 from app.services.requirements_generator import LocalRequirementsGenerator
 from app.workflow.graph import build_graph
 from app.workflow.jira_plan import JiraPlan
 from app.workflow.state import WorkflowState
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.types import Command
 
 
 def _initial_state(run_id: str = "run-test") -> WorkflowState:
@@ -82,14 +81,17 @@ def test_graph_pauses_for_clarification_then_pauses_for_approval() -> None:
     assert "approve_jira_plan" in jira_review.next
     assert jira_review.values["jira_plan"]["stories"]
 
-    graph.invoke(Command(resume={"decision": "approved", "actor": "test-user"}), config=config)
+    approval = jira_review.interrupts[0].value
+    graph.invoke(Command(resume={"decision": "approved", "actor": "test-user",
+                                 "approval_id": approval["approval_id"], "artifact_hash": approval["artifact_hash"]}), config=config)
     architecture_review = graph.get_state(config)
     assert architecture_review.values["status"] == "waiting_for_user"
     assert architecture_review.values["current_stage"] == "architecture"
     assert "approve_architecture" in architecture_review.next
     assert architecture_review.values["jira_issue_map"]["epic"]["key"] == "TEST-1"
     jira_approval = next(
-        item for item in architecture_review.values["approval_requests"] if item["approval_type"] == "jira_plan"
+        item for item in architecture_review.values["approval_requests"]
+        if item["approval_type"] == "jira_plan" and item["decision"] == "approved"
     )
     assert jira_approval["actor"] == "test-user"
 

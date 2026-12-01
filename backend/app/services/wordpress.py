@@ -15,6 +15,7 @@ from app.services.coding_workspace import EXCLUDED_DIRS, EXCLUDED_NAMES
 
 PLAYGROUND_PACKAGE = "@wp-playground/cli@3.1.65"
 WORDPRESS_RELEASE = "https://wordpress.org/wordpress-7.1.5.zip"
+WORDPRESS_SHA256 = "cd44160a3fcce179fe170331132fcfc05e84e2f9284e2aad38df2aea6edaeab1"
 WOOCOMMERCE_VERSION = "11.3.1"
 WOOCOMMERCE_SHA256 = "1502600c738840f7f9ebfa2f11e1aaff087221a5fc5a2006c51be2d874ae2a09"
 CHECK_NAME = "WordPress theme smoke test"
@@ -61,25 +62,37 @@ def needs_woocommerce(themes: list[Path]) -> bool:
 def woocommerce_package(tools: Path) -> Path:
     """Keep a verified copy outside generated workspaces; publish only complete downloads."""
     package = tools / f"woocommerce.{WOOCOMMERCE_VERSION}.zip"
+    return _verified_package(package, f"https://downloads.wordpress.org/plugin/{package.name}",
+                             WOOCOMMERCE_SHA256, f"WooCommerce {WOOCOMMERCE_VERSION}", 32)
+
+
+def wordpress_core_package(tools: Path) -> Path:
+    # Use the same custom-release cache name as Playground and the verification image.
+    cache_key = hashlib.sha1(WORDPRESS_RELEASE.encode(), usedforsecurity=False).hexdigest()[:8]
+    package = tools / ".wordpress-playground" / f"custom-{cache_key}.zip"
+    return _verified_package(package, WORDPRESS_RELEASE, WORDPRESS_SHA256, "WordPress core", 64)
+
+
+def _verified_package(package: Path, url: str, sha256: str, name: str, limit_mib: int) -> Path:
     if package.is_file():
         with package.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() == WOOCOMMERCE_SHA256:
+            if hashlib.file_digest(stream, "sha256").hexdigest() == sha256:
                 return package
-    with tempfile.TemporaryDirectory(dir=tools) as staging:
+    package.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=package.parent) as staging:
         download = Path(staging) / package.name
-        url = f"https://downloads.wordpress.org/plugin/{package.name}"
         digest = hashlib.sha256()
         try:
             with urlopen(url, timeout=45) as response, download.open("wb") as stream:
                 while chunk := response.read(128 * 1024):
                     stream.write(chunk)
-                    if stream.tell() > 32 * 1024 * 1024:
-                        raise ValueError("WooCommerce package exceeds the download limit.")
+                    if stream.tell() > limit_mib * 1024 * 1024:
+                        raise ValueError(f"{name} package exceeds the download limit.")
                     digest.update(chunk)
         except (URLError, TimeoutError) as exc:
-            raise OSError(f"Could not download WooCommerce {WOOCOMMERCE_VERSION}: {exc}") from exc
-        if digest.hexdigest() != WOOCOMMERCE_SHA256:
-            raise ValueError("Downloaded WooCommerce package did not match the pinned SHA-256.")
+            raise OSError(f"Could not download {name}: {exc}") from exc
+        if digest.hexdigest() != sha256:
+            raise ValueError(f"Downloaded {name} package did not match the pinned SHA-256.")
         download.replace(package)
     return package
 

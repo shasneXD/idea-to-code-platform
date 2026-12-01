@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +9,7 @@ from app import main
 from app.services.coding_workspace import CodingWorkspace
 from app.services.frontend_scaffold import bootstrap_frontend
 from app.services.verification import AcceptanceReviewer, VerificationRunner
+from app.services.verification_worker import CommandResult
 from app.workflow.graph import build_graph
 from fastapi.testclient import TestClient
 from langgraph.checkpoint.memory import MemorySaver
@@ -31,7 +31,7 @@ def test_verification_blocks_when_workspace_has_no_test_or_build_commands(tmp_pa
     assert result["frontend_bootstrap_available"] is False
 
 
-def test_node_scripts_run_without_forwarding_credentials(tmp_path: Path, monkeypatch) -> None:
+def test_node_scripts_are_dispatched_as_fixed_operations(tmp_path: Path, monkeypatch) -> None:
     workspace = CodingWorkspace("verify-run-456", tmp_path / "workspaces")
     (workspace.path / "package.json").write_text(
         '{"scripts":{"test":"vitest run","lint":"eslint .","typecheck":"tsc --noEmit","build":"vite build"}}',
@@ -39,20 +39,18 @@ def test_node_scripts_run_without_forwarding_credentials(tmp_path: Path, monkeyp
     )
     (workspace.path / "node_modules").mkdir()
     monkeypatch.setenv("OPENAI_API_KEY", "must-not-be-forwarded")
-    commands: list[list[str]] = []
+    operations: list[str] = []
 
-    def fake_run(command, **kwargs):
-        commands.append(command)
-        assert kwargs["shell"] is False
-        assert kwargs["timeout"] == 120
-        assert "OPENAI_API_KEY" not in kwargs["env"]
-        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+    def fake_run(root, project, operation):
+        operations.append(operation)
+        assert root == project == workspace.path.resolve()
+        return CommandResult(exit_code=0, output="ok")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr("app.services.verification.run_isolated", fake_run)
     result = VerificationRunner().run(workspace)
 
     assert result["status"] == "passed"
-    assert commands == [["npm", "run", name] for name in ("test", "lint", "typecheck", "build")]
+    assert operations == [f"npm:{name}" for name in ("test", "lint", "typecheck", "build")]
     assert {item["status"] for item in result["checks"] if item["kind"] != "security"} == {"passed"}
 
 
@@ -64,11 +62,12 @@ def test_node_scripts_are_discovered_in_nested_frontend_project(tmp_path: Path, 
     (project / "node_modules").mkdir()
     called_cwds: list[Path] = []
 
-    def fake_run(command, **kwargs):
-        called_cwds.append(kwargs["cwd"])
-        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+    def fake_run(root, project, operation):
+        assert root == workspace.path.resolve()
+        called_cwds.append(project)
+        return CommandResult(exit_code=0, output="ok")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr("app.services.verification.run_isolated", fake_run)
     result = VerificationRunner().run(workspace)
 
     assert called_cwds == [project.resolve(), project.resolve()]
@@ -138,6 +137,75 @@ def test_acceptance_review_marks_omitted_criteria_unclear(monkeypatch) -> None:
     assert [item["status"] for item in result["assessments"]] == ["met", "unclear"]
 
 
+def test_planned_runtime_evidence_precedes_source_review(monkeypatch):
+    from app.services import verification, wordpress
+
+    monkeypatch.setattr(verification.settings, "openai_api_key", None)
+    tasks = [{"jira_task_key": "SHOP-1", "planned_criteria": [
+        {"criterion_id": "S1-T1-C1", "criterion": "The CI suite finishes green", "target": "Project suite", "evidence_type": "test_suite"},
+        {"criterion_id": "S1-T1-C2", "criterion": "The basket recalculates on quantity changes", "target": "WooCommerce Store API cart", "evidence_type": "woocommerce_cart_totals"},
+        {"criterion_id": "S1-T1-C3", "criterion": "Email received after order placement", "target": "Order confirmation inbox", "evidence_type": "manual"},
+    ]}]
+    checks = [{"kind": "test", "name": "pytest", "status": "passed", "exit_code": 0},
+              {"kind": "integration", "name": wordpress.COMMERCE_CHECK, "status": "passed", "exit_code": 0}]
+    result = AcceptanceReviewer().review(tasks=tasks, files=[], checks=checks)
+    assert result["status"] == "reviewed"
+    assert [item["status"] for item in result["assessments"]] == ["met", "met", "unclear"]
+    assert result["assessments"][0]["evidence_checks"] == ["pytest"]
+    blocked = AcceptanceReviewer().review(tasks=tasks, files=[], checks=[{**checks[0], "status": "blocked", "exit_code": None}])
+    assert [item["status"] for item in blocked["assessments"]] == ["unclear", "unclear", "unclear"]
+
+
+def test_planned_source_review_matches_id_and_keeps_runtime_out_of_model_prompt(monkeypatch):
+    from app.services import verification
+
+    monkeypatch.setattr(verification.settings, "openai_api_key", "fixture")
+    rows = [
+        {"criterion_id": "S1-T1-C1", "criterion": "Tests pass", "target": "Project suite", "evidence_type": "test_suite"},
+        {"criterion_id": "S1-T1-C2", "criterion": "The required labels are present", "target": "Cart", "evidence_type": "source"},
+        {"criterion_id": "S1-T1-C3", "criterion": "The required labels are present", "target": "Checkout", "evidence_type": "source"},
+    ]
+
+    def parse(**kwargs):
+        scope = json.loads(kwargs["input"][1]["content"])
+        assert scope["tasks"][0]["planned_criteria"] == rows[1:]
+        assert scope["checks"] == []
+        return SimpleNamespace(output_parsed=verification.AcceptanceReview(assessments=[
+            verification.CriterionAssessment(jira_task_key="SHOP-1", criterion_id="S1-T1-C2",
+                criterion="Paraphrased model response", evidence_paths=["src/Cart.tsx"],
+                evidence_snippets=[verification.SourceExcerpt(path="src/Cart.tsx", quote="aria-label=\"Cart\"")],
+                status="met", explanation="The label appears in the cart component."),
+        ]))
+
+    monkeypatch.setattr("openai.OpenAI", lambda **_: SimpleNamespace(responses=SimpleNamespace(parse=parse)))
+    results = AcceptanceReviewer().review(tasks=[{"jira_task_key": "SHOP-1", "planned_criteria": rows}],
+        files=[{"path": "src/Cart.tsx", "content": 'export default () => <section aria-label="Cart" />;'}],
+        checks=[{"name": "pytest", "kind": "test", "status": "failed", "exit_code": 1}])
+    assert results["status"] == "needs_human"
+    assert [item["status"] for item in results["assessments"]] == ["not_met", "met", "unclear"]
+    assert results["assessments"][1]["criterion"] == rows[1]["criterion"]
+
+
+def test_planned_source_with_missing_or_invented_quote_is_not_verified(monkeypatch):
+    from app.services import verification
+    from app.services.acceptance_evidence import verification_status
+
+    monkeypatch.setattr(verification.settings, "openai_api_key", "fixture")
+    row = {"criterion_id": "S1-T1-C1", "criterion": "The cart has an accessible label", "target": "Cart", "evidence_type": "source"}
+    response = verification.CriterionAssessment(
+        jira_task_key="SHOP-1", criterion_id=row["criterion_id"], criterion=row["criterion"], status="met",
+        evidence_paths=["src/Cart.tsx"], explanation="The label appears in the cart component.",
+    )
+    for snippets in ([], [verification.SourceExcerpt(path="src/Cart.tsx", quote='aria-label="Cart"')]):
+        model_response = verification.AcceptanceReview(assessments=[response.model_copy(update={"evidence_snippets": snippets})])
+        monkeypatch.setattr(AcceptanceReviewer, "_ask_source_model", staticmethod(lambda *_, result=model_response: result))
+        result = AcceptanceReviewer().review(tasks=[{"jira_task_key": "SHOP-1", "planned_criteria": [row]}],
+                                             files=[{"path": "src/Cart.tsx", "content": "export default () => <section />;"}])
+        assert result["assessments"][0]["status"] == "unclear"
+        assert verification_status("passed", result["status"], result["assessments"]) == "needs_human"
+    assert verification_status("passed", "reviewed", [response.model_dump()]) == "needs_human"
+
+
 def test_verification_node_resumes_from_completed_coding_checkpoint(tmp_path: Path) -> None:
     workspace = CodingWorkspace("verify-graph-123", tmp_path / "workspaces")
     workspace.write_files([{"path": "src/App.tsx", "content": "export default function App() {}", "purpose": "page"}])
@@ -150,7 +218,10 @@ def test_verification_node_resumes_from_completed_coding_checkpoint(tmp_path: Pa
         def review(self, **_kwargs):
             return {
                 "status": "reviewed",
-                "assessments": [{"jira_task_key": "SCRUM-1", "criterion": "Page renders", "status": "met", "evidence_paths": ["src/App.tsx"], "explanation": "Page component exists."}],
+                "assessments": [{"jira_task_key": "SCRUM-1", "criterion_id": "S1-T1-C1", "criterion": "Page component exists",
+                                 "target": "App component", "evidence_type": "source", "status": "met",
+                                 "evidence_paths": ["src/App.tsx"], "evidence_snippets": [{"path": "src/App.tsx", "quote": "export default function App() {}"}],
+                                 "explanation": "Page component exists."}],
             }
 
     graph = build_graph(
@@ -383,6 +454,7 @@ def test_wordpress_verification_reuses_checkpoint_and_picks_theme_action(monkeyp
     monkeypatch.setattr(main.settings, "checkpoint_sqlite_path", str(tmp_path / "runs.sqlite"))
     monkeypatch.setattr(main.settings, "coding_workspace_root", str(root))
     monkeypatch.setattr(main.settings, "openai_api_key", None)
+    monkeypatch.setattr(main, "runner_available", lambda: False)
     workspace = CodingWorkspace(run_id, root)
     theme = workspace.path / "wp-content/themes/candle-shop-theme"
     theme.mkdir(parents=True)
@@ -421,16 +493,13 @@ def test_wordpress_verification_reuses_checkpoint_and_picks_theme_action(monkeyp
         assert not (workspace.path / "frontend").exists()
         assert client.post(base + "/verification/retry").status_code == 409
         assert client.get(base).json()["retry_counts"] == retries
-        cli = wordpress.playground_cli(root)
-        cli.parent.mkdir(parents=True)
-        cli.touch(mode=0o755)
+        monkeypatch.setattr("app.services.verification.runner_available", lambda: True)
+        monkeypatch.setattr(main, "runner_available", lambda: True)
 
-        def fake_cli(argv, **kwargs):
-            assert Path(argv[0]) == cli and argv[1] == "run-blueprint"
-            assert not any("mount" in arg for arg in argv)
-            assert "OPENAI_API_KEY" not in kwargs["env"]
-            work = kwargs["cwd"]
-            filename = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--blueprint="))
+        def fake_cli(snapshot, work, operation):
+            assert snapshot == work
+            assert operation in {"wordpress:blueprint", "wordpress:commerce"}
+            filename = operation.split(":")[1] + ".json"
             spec = json.loads((work / filename).read_text())
             if filename == "commerce.json":
                 assert any(step.get("code") == wordpress.PHP_TEST_ORDER for step in spec["steps"])
@@ -443,9 +512,9 @@ def test_wordpress_verification_reuses_checkpoint_and_picks_theme_action(monkeyp
             assert any(s["step"] == "activateTheme" and s["themeFolderName"] == theme.name for s in spec["steps"])
             with zipfile.ZipFile(work / "theme-0.zip") as bundle:
                 assert set(bundle.namelist()) == {"candle-shop-theme/style.css", "candle-shop-theme/index.php"}
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return CommandResult(exit_code=0)
 
-        monkeypatch.setattr(subprocess, "run", fake_cli)
+        monkeypatch.setattr("app.services.verification.run_isolated", fake_cli)
         checked = client.post(base + "/verification/retry").json()
         check = next(c for c in checked["test_results"]["checks"] if c["name"] == wordpress.CHECK_NAME)
         assert check["status"] == "passed" and check["kind"] == "smoke"
@@ -580,7 +649,10 @@ def test_update_saved_acceptance_evidence_survives_restart_without_retesting(tmp
 
 def test_only_unambiguous_source_and_successful_matching_check_count_as_evidence():
     from app.services import wordpress
-    from app.services.acceptance_evidence import link_runtime_evidence, resolve_source_paths
+    from app.services.acceptance_evidence import (
+        link_runtime_evidence,
+        resolve_source_paths,
+    )
 
     paths = {"a/style.css", "b/style.css", "b/buttons.css"}
     assert resolve_source_paths(["style.css", "../buttons.css"], paths) == ([], False)

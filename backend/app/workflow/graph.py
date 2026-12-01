@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import hashlib
-import json
 from datetime import UTC, datetime
 from typing import Any, Literal
+from uuid import uuid4
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -18,12 +17,19 @@ from app.services.coding_agent import CodingAgent, get_coding_agent
 from app.services.coding_workspace import CodingWorkspace
 from app.services.design_generator import DesignGenerator, get_design_generator
 from app.services.jira_client import JiraRestClient
-from app.services.jira_plan_generator import JiraPlanGenerator, get_jira_plan_generator
+from app.services.jira_plan_generator import (
+    JiraPlanGenerator,
+    LocalJiraPlanGenerator,
+    get_jira_plan_generator,
+    revise_local_plan,
+)
 from app.services.requirements_generator import (
     RequirementsGenerator,
     get_requirements_generator,
 )
 from app.services.verification import AcceptanceReviewer, VerificationRunner
+from app.workflow.approval import artifact_hash as _artifact_hash
+from app.workflow.approval import jira_site_digest, latest_jira_approval, pending_jira_approval
 from app.workflow.jira_plan import JiraPlan
 from app.workflow.state import WorkflowState
 
@@ -34,11 +40,6 @@ def _utc_now() -> str:
 
 def _event(stage: str, message: str, kind: str = "info") -> dict[str, str]:
     return {"timestamp": _utc_now(), "stage": stage, "message": message, "kind": kind}
-
-
-def _artifact_hash(artifact: dict[str, Any]) -> str:
-    payload = json.dumps(artifact, sort_keys=True, ensure_ascii=False).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
 
 
 def build_graph(
@@ -53,6 +54,8 @@ def build_graph(
     code_retriever: CodeRetriever | None = None,
     verification_runner: VerificationRunner | None = None,
     acceptance_reviewer: AcceptanceReviewer | None = None,
+    *,
+    coding_context_repair: bool = True,
 ):
     """Build a resumable requirements-to-task-code workflow."""
     requirements_agent = requirements_generator or get_requirements_generator()
@@ -295,15 +298,25 @@ def build_graph(
         return "reject"
 
     def draft_jira_plan(state: WorkflowState) -> dict[str, Any]:
-        plan = jira_planner.generate(
-            idea=state["idea"],
-            requirements=state.get("requirements", {}),
-            design=state.get("design_spec", {}),
-            feedback=state.get("jira_plan_feedback", ""),
-        )
+        feedback = state.get("jira_plan_feedback", "")
+        if isinstance(jira_planner, LocalJiraPlanGenerator) and feedback and state.get("jira_plan"):
+            plan = revise_local_plan(JiraPlan.model_validate(state["jira_plan"]), feedback)
+        else:
+            plan = jira_planner.generate(
+                idea=state["idea"],
+                requirements=state.get("requirements", {}),
+                design=state.get("design_spec", {}),
+                feedback=feedback,
+            )
+        plan_data = plan.model_dump(mode="json")
+        for story_index, story in enumerate(plan_data["stories"], 1):
+            for task_index, task in enumerate(story["tasks"], 1):
+                for criterion_index, evidence in enumerate(task["acceptance_evidence"], 1):
+                    evidence["criterion_id"] = f"S{story_index}-T{task_index}-C{criterion_index}"
         return {
-            "jira_plan": plan.model_dump(mode="json"),
+            "jira_plan": plan_data,
             "jira_project_key": settings.jira_project_key or "",
+            "jira_site_digest": jira_site_digest(settings.jira_base_url),
             "current_stage": "planning",
             "status": "running",
             "events": [_event("planning", "Prepared a draft Jira epic, stories, and engineering tasks.")],
@@ -318,6 +331,7 @@ def build_graph(
                 {
                     "approval_type": "jira_plan",
                     "decision": "pending",
+                    "approval_id": str(uuid4()),
                     "requested_at": _utc_now(),
                     "artifact_hash": _artifact_hash(state.get("jira_plan", {})),
                 },
@@ -326,25 +340,31 @@ def build_graph(
         }
 
     def approve_jira_plan(state: WorkflowState) -> dict[str, Any]:
+        pending = pending_jira_approval(state)
+        if pending is None:
+            raise ValueError("The current Jira plan has no matching approval.")
         decision = interrupt(
             {
                 "kind": "jira_plan_approval",
                 "jira_plan": state.get("jira_plan", {}),
                 "choices": ["approved", "changes_requested", "rejected"],
+                **pending,
             }
         )
-        approvals = list(state.get("approval_requests", []))
-        if approvals:
-            approvals[-1] = {
-                **approvals[-1],
+        if any(decision.get(key) != value for key, value in pending.items()):
+            raise ValueError("The Jira plan changed before the decision was saved.")
+        if decision.get("decision") not in {"approved", "changes_requested", "rejected"}:
+            raise ValueError("Invalid Jira plan decision.")
+        request = latest_jira_approval(state)
+        assert request is not None
+        result: dict[str, Any] = {
+            "approval_requests": [*state.get("approval_requests", []), {
+                **request,
+                **pending,
                 "decision": decision["decision"],
                 "decided_at": _utc_now(),
                 "actor": decision.get("actor", "user"),
-            }
-        result: dict[str, Any] = {
-            "approval_requests": approvals,
-            "jira_plan_decision": decision["decision"],
-            "jira_plan_approved": decision["decision"] == "approved",
+            }],
             "jira_plan_feedback": decision.get("feedback", ""),
             "status": "running",
         }
@@ -356,7 +376,8 @@ def build_graph(
         return result
 
     def route_after_jira_approval(state: WorkflowState) -> Literal["create", "revise", "reject"]:
-        decision = state.get("jira_plan_decision")
+        approval = latest_jira_approval(state)
+        decision = approval["decision"] if approval else state.get("jira_plan_decision")
         if decision == "approved":
             return "create"
         if decision == "changes_requested" and state.get("jira_plan_revision_count", 0) <= 2:
@@ -365,11 +386,15 @@ def build_graph(
 
     def create_jira_issues(state: WorkflowState) -> dict[str, Any]:
         client = jira_client_builder()
-        created = client.create_plan(
-            run_id=state["run_id"], plan=JiraPlan.model_validate(state["jira_plan"])
-        )
+        plan = JiraPlan.model_validate(state["jira_plan"])
+        approval = latest_jira_approval(state)
+        if isinstance(client, JiraRestClient) and approval and approval["decision"] == "approved" and not approval.get("approval_id"):
+            created = client.create_plan(run_id=state["run_id"], plan=plan, legacy_reconcile_only=True)
+        else:
+            created = client.create_plan(run_id=state["run_id"], plan=plan)
         return {
             "jira_issue_map": created,
+            "jira_partial_issue_map": {},
             "current_stage": "planning",
             "status": "running",
             "events": [
@@ -476,6 +501,14 @@ def build_graph(
                         "summary": task.summary,
                         "description": task.description,
                         "acceptance_criteria": task.acceptance_criteria,
+                        "planned_criteria": [
+                            {
+                                "criterion": task.acceptance_criteria[criterion_index],
+                                **requirement.model_dump(mode="json"),
+                                "criterion_id": requirement.criterion_id or f"S{story_index + 1}-T{task_index + 1}-C{criterion_index + 1}",
+                            }
+                            for criterion_index, requirement in enumerate(task.acceptance_evidence)
+                        ],
                         "status": "queued",
                     }
                 )
@@ -496,21 +529,20 @@ def build_graph(
             "events": [_event("coding", f"Prepared {len(tasks)} Jira tasks for sequential implementation in an isolated run workspace.")],
         }
 
-    def code_next_task(state: WorkflowState) -> dict[str, Any]:
-        tasks = state.get("coding_tasks", [])
-        index = state.get("coding_task_index", 0)
-        if index >= len(tasks):
-            return {"status": "running"}
-        workspace = workspace_builder(state["run_id"])
-        task = tasks[index]
-        current_files = workspace.inspect()
+    def implement_coding_task(
+        state: WorkflowState, workspace: CodingWorkspace, task: dict[str, Any], index: int,
+    ) -> dict[str, Any]:
+        inventory = workspace.inventory()
+        ranked = CodeRetriever.rank_inventory(inventory, task)
+        current_files = workspace.inspect(candidates=ranked)
         retrieved = retriever.retrieve(
             run_id=state["run_id"],
             task=task,
             architecture=state.get("architecture", {}),
             files=current_files,
         )
-        existing_paths = {item["path"] for item in current_files}
+        existing_paths = {item["path"] for item in inventory}
+        context_hashes = {item["path"]: item["sha256"] for item in current_files}
         task_for_model = {**task, "existing_workspace_paths": sorted(existing_paths)}
         change, model_metadata = code_agent.implement_task(
             task=task_for_model,
@@ -523,16 +555,25 @@ def build_graph(
         uncontextualized_targets = {
             item.path for item in change.files if item.path in existing_paths and item.path not in editable_paths
         }
+        if uncontextualized_targets and not coding_context_repair:
+            raise ValueError(
+                "The coding model targeted existing files outside its editable context: "
+                + ", ".join(sorted(uncontextualized_targets))
+            )
         if uncontextualized_targets:
+            target_files = workspace.inspect(
+                candidates=[item for item in ranked if item["path"] in uncontextualized_targets],
+            )
+            context_hashes.update({item["path"]: item["sha256"] for item in target_files})
             retrieved = CodeRetriever.include_existing_edit_targets(
                 result=retrieved,
-                files=current_files,
+                files=target_files,
                 paths=uncontextualized_targets,
             )
             task_for_model = {
                 **task_for_model,
                 "context_repair_feedback": (
-                    "The previous response targeted an existing file that was not in the editable RAG context. "
+                    "The previous response targeted an existing file that was not in the editable context. "
                     "That complete file is now supplied and marked editable. Rework this task using the supplied "
                     "file content; do not overwrite any other existing path unless it is marked editable."
                 ),
@@ -551,7 +592,7 @@ def build_graph(
             }
             if repeated_uncontextualized_targets:
                 raise ValueError(
-                    "The coding model again targeted existing files outside its editable RAG context: "
+                    "The coding model again targeted existing files outside its editable context: "
                     + ", ".join(sorted(repeated_uncontextualized_targets))
                 )
             model_metadata = {
@@ -564,28 +605,37 @@ def build_graph(
                 + (model_metadata.get("output_tokens") or 0),
                 "context_repair_attempts": 1,
             }
-        written = workspace.write_files(
-            [item.model_dump(mode="json") for item in change.files],
-            allowed_existing_paths=editable_paths,
+        return workspace.apply_task(
+            index=index,
+            result={
+                "jira_task_key": task["jira_task_key"],
+                "summary": change.summary,
+                "model": model_metadata,
+                "retrieved_sources": retrieved["sources"],
+                "indexed_chunks": retrieved["indexed_chunks"],
+                "retrieval": retrieved["retrieval"],
+            },
+            files=[item.model_dump(mode="json") for item in change.files],
+            expected_hashes={path: context_hashes[path] for path in editable_paths},
         )
+
+    def code_next_task(state: WorkflowState) -> dict[str, Any]:
+        tasks = state.get("coding_tasks", [])
+        index = state.get("coding_task_index", 0)
+        if index >= len(tasks):
+            return {"status": "running"}
+        workspace = workspace_builder(state["run_id"])
+        task = tasks[index]
+        result = workspace.resume_task(index=index, jira_task_key=task["jira_task_key"])
+        if result is None:
+            result = implement_coding_task(state, workspace, task, index)
         updated_tasks = list(tasks)
-        updated_tasks[index] = {**task, "status": "implemented", "implementation_summary": change.summary}
+        updated_tasks[index] = {**task, "status": "implemented", "implementation_summary": result["summary"]}
         return {
             "coding_tasks": updated_tasks,
             "coding_task_index": index + 1,
-            "coding_results": [
-                *state.get("coding_results", []),
-                {
-                    "jira_task_key": task["jira_task_key"],
-                    "summary": change.summary,
-                    "files": written,
-                    "model": model_metadata,
-                    "retrieved_sources": retrieved["sources"],
-                    "indexed_chunks": retrieved["indexed_chunks"],
-                    "retrieval": retrieved["retrieval"],
-                },
-            ],
-            "generated_files": [*state.get("generated_files", []), *written],
+            "coding_results": [*state.get("coding_results", []), result],
+            "generated_files": [*state.get("generated_files", []), *result["files"]],
             "current_stage": "coding",
             "status": "running",
             "events": [
@@ -706,7 +756,7 @@ def build_graph(
     graph.add_node("draft_jira_plan", draft_jira_plan, retry_policy=RetryPolicy(max_attempts=2))
     graph.add_node("prepare_jira_approval", prepare_jira_approval)
     graph.add_node("approve_jira_plan", approve_jira_plan)
-    graph.add_node("create_jira_issues", create_jira_issues, retry_policy=RetryPolicy(max_attempts=2))
+    graph.add_node("create_jira_issues", create_jira_issues)
     graph.add_node("draft_architecture", draft_architecture, retry_policy=RetryPolicy(max_attempts=2))
     graph.add_node("prepare_architecture_approval", prepare_architecture_approval)
     graph.add_node("approve_architecture", approve_architecture)

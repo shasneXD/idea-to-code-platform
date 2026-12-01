@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
-from langgraph.checkpoint.memory import MemorySaver
-from langgraph.types import Command
-
+from app.services import coding_workspace
 from app.services.code_retrieval import CodeRetriever, chunk_workspace_files
-from app.services.coding_workspace import CodingWorkspace, WorkspaceError
+from app.services.coding_agent import CodingAgent, CodingOutputError
+from app.services.coding_workspace import (
+    MAX_CONTEXT_BYTES,
+    CodingWorkspace,
+    WorkspaceError,
+)
 from app.workflow.coding import (
     ArchitectureSpec,
     GeneratedFile,
@@ -18,6 +23,9 @@ from app.workflow.coding import (
 )
 from app.workflow.graph import build_graph
 from app.workflow.jira_plan import EngineeringTask, JiraPlan, UserStory
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import Command
+from openai import OpenAI
 
 
 def test_workspace_inspects_prior_files_and_excludes_secrets(tmp_path: Path) -> None:
@@ -50,6 +58,94 @@ def test_workspace_blocks_secret_patterns_and_unretrieved_overwrites(tmp_path: P
         workspace.write_files([{"path": "src/token.ts", "content": 'const token = "ghp_' + "A" * 40 + '"', "purpose": "token"}])
 
 
+def test_workspace_ranks_an_inventory_before_reading_file_content(tmp_path: Path) -> None:
+    workspace = CodingWorkspace("coding-run-123", tmp_path / "workspaces")
+    files = [
+        {"path": "a-oversize.txt", "content": "x" * (MAX_CONTEXT_BYTES + 1)},
+        {"path": "b-filler.txt", "content": "y" * MAX_CONTEXT_BYTES},
+        {"path": "src/ZCatalogCard.tsx", "content": "export const catalogCard = true;"},
+    ]
+    workspace.write_files(files)
+    inventory = workspace.inventory()
+    assert [(entry["path"], entry["size"]) for entry in inventory] == [
+        (file["path"], len(file["content"])) for file in files
+    ]
+    assert [entry["path"] for entry in workspace.inspect()] == ["b-filler.txt"]
+    task = {"summary": "Show names on catalog cards"}
+    candidates = CodeRetriever.rank_inventory(inventory, task)
+    result = CodeRetriever(mode="path").retrieve(
+        run_id="coding-run-123", task=task, architecture={}, files=workspace.inspect(candidates=candidates),
+    )
+    assert result["retrieval"] == "deterministic-path"
+    assert result["context_files"][0]["path"] == "src/ZCatalogCard.tsx"
+    assert result["context_files"][0]["editable"] is True
+
+
+def test_workspace_resumes_the_same_batch_after_an_interrupted_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "workspaces"
+    workspace = CodingWorkspace("coding-run-123", root)
+    old = workspace.write_files([{"path": "app.py", "content": "original"}])[0]
+    changes = [
+        {"path": "app.py", "content": "updated", "purpose": "Update the app"},
+        {"path": "test_app.py", "content": "test", "purpose": "Cover the app"},
+    ]
+    result = {"jira_task_key": "FLOWER-10", "summary": "Update and cover the app"}
+    atomic_write = coding_workspace._atomic_write
+
+    def fail_second_target(path: Path, content: bytes) -> None:
+        if path.name == "test_app.py":
+            raise OSError("simulated stop after first replacement")
+        atomic_write(path, content)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(coding_workspace, "_atomic_write", fail_second_target)
+        with pytest.raises(OSError, match="simulated stop"):
+            workspace.apply_task(
+                index=0, result=result, files=changes, expected_hashes={"app.py": old["sha256"]},
+            )
+    before_recovery = workspace.path / "app.py"
+    initial_file_stat = before_recovery.stat()
+    assert before_recovery.read_text() == "updated"
+    assert not (workspace.path / "test_app.py").exists()
+
+    reopened = CodingWorkspace("coding-run-123", root)
+    recovered = reopened.resume_task(index=0, jira_task_key="FLOWER-10")
+    assert recovered is not None
+    assert recovered["summary"] == result["summary"]
+    assert [(file["path"], file["purpose"]) for file in recovered["files"]] == [
+        (file["path"], file["purpose"]) for file in changes
+    ]
+    assert (reopened.path / "test_app.py").read_text() == "test"
+    assert before_recovery.stat().st_ino == initial_file_stat.st_ino
+    assert reopened.resume_task(index=0, jira_task_key="FLOWER-10") == recovered
+
+
+def test_workspace_requires_conflicting_edits_to_be_reconciled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = CodingWorkspace("coding-run-123", tmp_path / "workspaces")
+    atomic_write = coding_workspace._atomic_write
+
+    def fail_after_journaling(path: Path, content: bytes) -> None:
+        if path.parent == workspace.path:
+            raise OSError("simulated stop after publishing the journal")
+        atomic_write(path, content)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(coding_workspace, "_atomic_write", fail_after_journaling)
+        with pytest.raises(OSError, match="simulated stop"):
+            workspace.apply_task(
+                index=0, result={"jira_task_key": "FLOWER-10"},
+                files=[{"path": "a.txt", "content": "first"}, {"path": "b.txt", "content": "second"}],
+                expected_hashes={},
+            )
+    (workspace.path / "b.txt").write_text("manually edited")
+    with pytest.raises(WorkspaceError, match="differs from both recorded versions"):
+        workspace.resume_task(index=0, jira_task_key="FLOWER-10")
+    assert not (workspace.path / "a.txt").exists()
+    assert (workspace.path / "b.txt").read_text() == "manually edited"
+
+
 def test_code_chunks_are_stable_and_source_located() -> None:
     source = {"path": "src/catalog.ts", "content": "\n".join(f"line {index}" for index in range(700))}
 
@@ -59,6 +155,43 @@ def test_code_chunks_are_stable_and_source_located() -> None:
     assert chunks[0]["path"] == "src/catalog.ts"
     assert chunks[0]["start_line"] == 1
     assert chunks[0]["id"] == chunk_workspace_files([source])[0]["id"]
+
+
+def test_coding_provider_preserves_usage_for_incomplete_responses() -> None:
+    request_bodies = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        request_bodies.append(json.loads(request.content))
+        complete = len(request_bodies) == 1
+        status = "completed" if complete else "incomplete"
+        response_text = json.dumps({
+            "summary": "Apply a fixture patch",
+            "files": [{"path": "fixture.py", "purpose": "Update fixture", "content": "example = True\n"}],
+            "implementation_notes": [],
+        }) if complete else '{"summary":"truncated'
+        return httpx.Response(200, json={
+            "id": "resp_fixture", "object": "response", "status": status, "model": "fixture",
+            "created_at": 1.0, "parallel_tool_calls": False, "tool_choice": "none", "tools": [],
+            "output": [{
+                "id": "msg_fixture", "type": "message", "role": "assistant", "status": status,
+                "content": [{"type": "output_text", "text": response_text, "annotations": []}],
+            }],
+            "usage": {"input_tokens": 27, "output_tokens": 13, "total_tokens": 40},
+        })
+
+    with OpenAI(api_key="local-test", http_client=httpx.Client(transport=httpx.MockTransport(respond))) as client:
+        agent = CodingAgent(client=client)
+        inputs = {"task": {"summary": "Change the fixture"}, "architecture": {}, "current_files": []}
+        change, usage = agent.implement_task(**inputs)
+        with pytest.raises(CodingOutputError) as error:
+            agent.implement_task(**inputs)
+
+    assert change.files[0].path == "fixture.py"
+    assert usage["provider_status"] == "completed"
+    assert error.value.metadata["provider_status"] == "incomplete"
+    assert error.value.metadata["input_tokens"] == usage["input_tokens"] == 27
+    assert error.value.metadata["output_tokens"] == usage["output_tokens"] == 13
+    assert request_bodies[0] == request_bodies[1]
 
 
 class _FakeVectorClient:
@@ -248,6 +381,8 @@ class _RepairingCodingAgent:
     def implement_task(self, *, task, architecture, current_files):
         self.calls.append(current_files)
         if len(self.calls) == 1:
+            assert "src/z.ts" in task["existing_workspace_paths"]
+            assert all(item["path"] != "src/z.ts" for item in current_files)
             return (
                 TaskCodeChange(
                     summary="Update the existing secondary file",
@@ -293,8 +428,22 @@ class _Retriever:
         }
 
 
-def test_graph_approves_architecture_then_implements_tasks_sequentially(tmp_path: Path) -> None:
+@pytest.mark.parametrize("post_write_interrupt", [False, True])
+def test_graph_approves_architecture_then_implements_tasks_sequentially(
+    tmp_path: Path, post_write_interrupt: bool,
+) -> None:
     coder = _CodingAgent()
+    interrupt_checkpoint = post_write_interrupt
+
+    class WorkspaceWithInterruption(CodingWorkspace):
+        def apply_task(self, **kwargs):
+            nonlocal interrupt_checkpoint
+            result = super().apply_task(**kwargs)
+            if interrupt_checkpoint:
+                interrupt_checkpoint = False
+                raise OSError("simulated stop before the task checkpoint")
+            return result
+
     graph = build_graph(
         checkpointer=MemorySaver(),
         requirements_generator=_NoopRequirements(),
@@ -303,7 +452,7 @@ def test_graph_approves_architecture_then_implements_tasks_sequentially(tmp_path
         jira_client_factory=_JiraClient,
         architecture_generator=_Architect(),
         coding_agent=coder,
-        coding_workspace_factory=lambda run_id: CodingWorkspace(run_id, tmp_path / "workspace"),
+        coding_workspace_factory=lambda run_id: WorkspaceWithInterruption(run_id, tmp_path / "workspace"),
         code_retriever=_Retriever(),
     )
     run_id = "milestone-5-run"
@@ -331,10 +480,16 @@ def test_graph_approves_architecture_then_implements_tasks_sequentially(tmp_path
     assert waiting.next == ("approve_architecture",)
     assert waiting.values["status"] == "waiting_for_user"
 
-    graph.invoke(
-        Command(resume={"decision": "approved", "feedback": "", "actor": "test"}),
-        config=config,
-    )
+    resume = Command(resume={"decision": "approved", "feedback": "", "actor": "test"})
+    if post_write_interrupt:
+        with pytest.raises(OSError, match="task checkpoint"):
+            graph.invoke(resume, config=config)
+        saved = graph.get_state(config)
+        assert saved.values["coding_task_index"] == 0
+        assert len(coder.calls) == 1
+        graph.invoke(None, config=config)
+    else:
+        graph.invoke(resume, config=config)
     result = graph.get_state(config).values
 
     assert result["status"] == "completed"
@@ -351,7 +506,8 @@ def test_graph_approves_architecture_then_implements_tasks_sequentially(tmp_path
 def test_graph_retrieves_existing_file_before_allowing_its_update(tmp_path: Path) -> None:
     coder = _RepairingCodingAgent()
     full_plan = _plan()
-    one_story = full_plan.stories[0].model_copy(update={"tasks": full_plan.stories[0].tasks[:1]})
+    task = full_plan.stories[0].tasks[0].model_copy(update={"description": "Start from src/a.ts."})
+    one_story = full_plan.stories[0].model_copy(update={"tasks": [task]})
     one_task_plan = full_plan.model_copy(update={"stories": [one_story]})
 
     class SingleTaskJiraClient:
@@ -378,7 +534,7 @@ def test_graph_retrieves_existing_file_before_allowing_its_update(tmp_path: Path
         if not workspace.inspect():
             workspace.write_files(
                 [
-                    {"path": "src/a.ts", "content": "export const a = 1;", "purpose": "A"},
+                    {"path": "src/a.ts", "content": "a" * MAX_CONTEXT_BYTES, "purpose": "A"},
                     {"path": "src/z.ts", "content": "export const z = 1;", "purpose": "Z"},
                 ]
             )

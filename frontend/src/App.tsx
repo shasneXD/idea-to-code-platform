@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 
-const stages = ['Requirements', 'Design', 'Jira plan', 'Code', 'Review', 'Deploy']
+const stages = ['Requirements', 'Design', 'Jira plan', 'Code', 'Review']
 const apiBase = import.meta.env.VITE_API_URL ?? 'http://localhost:8000'
 const LAST_RUN_KEY = 'idea-to-code:last-run-id'
 const LAST_IDEA_KEY = 'idea-to-code:last-idea'
@@ -31,11 +31,16 @@ type DesignSpec = {
   assumptions: string[]
   open_questions: string[]
 }
-type JiraTask = { summary: string; description: string; acceptance_criteria: string[] }
+const evidenceLabels = {
+  source: 'Source review', test_suite: 'Project tests', woocommerce_cart_totals: 'WooCommerce cart totals',
+  woocommerce_variation_stock: 'WooCommerce variation stock', local_preview: 'Local WordPress preview', manual: 'Human confirmation',
+}
+type CriterionEvidence = { criterion_id: string; target: string; evidence_type: keyof typeof evidenceLabels }
+type JiraTask = { summary: string; description: string; acceptance_criteria: string[]; acceptance_evidence?: CriterionEvidence[] }
 type JiraStory = { summary: string; description: string; acceptance_criteria: string[]; tasks: JiraTask[] }
 type JiraPlan = { epic_summary: string; epic_description: string; stories: JiraStory[]; planning_notes: string[] }
 type JiraIssue = { key: string; summary: string; tasks?: JiraIssue[] }
-type JiraIssueMap = { project_key: string; jira_base_url: string; epic: JiraIssue; stories: JiraIssue[]; issue_count: number }
+type JiraIssueMap = { project_key: string; jira_base_url: string; epic?: JiraIssue; stories: JiraIssue[]; issue_count: number }
 type Architecture = {
   summary: string
   frontend: string
@@ -48,10 +53,26 @@ type Architecture = {
 }
 type CodingTask = { jira_task_key: string; summary: string; status: string; implementation_summary?: string }
 type VerificationCheck = { name: string; kind: string; status: string; command?: string[] | null; duration_ms?: number; summary?: string; output?: string }
-type AcceptanceAssessment = { jira_task_key: string; criterion: string; status: string; evidence_paths: string[]; evidence_checks?: string[]; explanation: string }
+type AcceptanceAssessment = Partial<CriterionEvidence> & {
+  jira_task_key: string; criterion: string; status: 'met' | 'not_met' | 'unclear'; evidence_paths: string[];
+  evidence_checks?: string[]; evidence_snippets?: { path: string; quote: string }[]; explanation: string;
+}
+const verificationStatusLabels: Record<string, string> = { passed: 'Passed', failed: 'Failed', needs_human: 'Not verified' }
+function criterionStatusLabel(item: AcceptanceAssessment) {
+  if (item.status === 'not_met') return 'Not met'
+  const proof = item.evidence_type === 'source' ? item.evidence_snippets : item.evidence_checks
+  return item.status === 'met' && item.criterion_id && proof?.length ? 'Met' : 'Not verified'
+}
 type PendingAction = {
   kind: 'clarification' | 'requirements_approval' | 'retry_design' | 'design_approval' | 'jira_plan_approval' | 'architecture_approval'
   questions?: Clarification[]
+}
+type RecoveryKind = 'retry_jira_plan' | 'retry_jira_creation' | 'retry_architecture' | 'retry_coding' | 'recover_coding'
+type AvailableAction = { kind: RecoveryKind } | { kind: 'jira_plan_approval'; approval_id: string; artifact_hash: string }
+const deliveryRecovery = {
+  retry_jira_plan: { path: '/jira/plan/retry', label: 'Retry Jira plan drafting' },
+  retry_jira_creation: { path: '/jira/retry', label: 'Retry Jira creation' },
+  retry_architecture: { path: '/architecture/retry', label: 'Retry architecture drafting' },
 }
 type Run = {
   run_id: string
@@ -62,8 +83,11 @@ type Run = {
   design_spec?: DesignSpec
   design_approved?: boolean
   jira_plan?: JiraPlan
+  jira_project_key?: string
   jira_plan_approved?: boolean
+  jira_plan_revision_count?: number
   jira_issue_map?: JiraIssueMap
+  jira_partial_issue_map?: JiraIssueMap
   architecture?: Architecture
   architecture_approved?: boolean
   architecture_feedback?: string
@@ -83,15 +107,19 @@ type Run = {
     jira_task_key: string
     summary: string
     files: { path: string; purpose: string }[]
-    retrieved_sources?: { path: string; score: number; start_line: number; end_line: number }[]
+    retrieved_sources?: { path: string; score: number | null; start_line: number; end_line: number }[]
     indexed_chunks?: number
     retrieval?: string
   }[]
   clarification_questions: Clarification[]
   pending_action: PendingAction | null
-  integrations?: { jira_configured: boolean; jira_project_key?: string }
-  next_nodes?: string[]
+  available_actions: AvailableAction[]
+  integrations?: { jira_configured: boolean; jira_destination_changed?: boolean; jira_revision_help?: string | null }
   errors?: { code: string; message: string }[]
+}
+
+class ApiError extends Error {
+  constructor(message: string, readonly status: number) { super(message) }
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -102,7 +130,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (!response.ok) {
     const detail = await response.json().catch(() => null) as { detail?: string | { message?: string } } | null
     const message = typeof detail?.detail === 'string' ? detail.detail : detail?.detail?.message
-    throw new Error(message ?? `API returned ${response.status}`)
+    throw new ApiError(message ?? `API returned ${response.status}`, response.status)
   }
   return response.json() as Promise<T>
 }
@@ -256,31 +284,41 @@ export default function App() {
   }
 
   async function decideJiraPlan(decision: 'approved' | 'changes_requested' | 'rejected') {
-    if (!run) return
+    if (!run || !jiraApproval) return
+    const path = `/api/runs/${run.run_id}`
     setBusy(true)
     setError('')
     try {
-      const updated = await request<Run>(`/api/runs/${run.run_id}/jira/approval`, {
+      const updated = await request<Run>(`${path}/jira/approval`, {
         method: 'POST',
-        body: JSON.stringify({ decision, feedback }),
+        body: JSON.stringify({ decision, feedback, approval_id: jiraApproval.approval_id, artifact_hash: jiraApproval.artifact_hash }),
       })
       setRun(updated)
       setFeedback('')
     } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 409) {
+        try {
+          setRun(await request<Run>(path))
+          setFeedback('')
+        } catch {
+          setError(`${cause.message} Refresh the page to load the current review.`)
+          return
+        }
+      }
       setError(cause instanceof Error ? cause.message : 'Could not update the Jira plan')
     } finally {
       setBusy(false)
     }
   }
 
-  async function retryJira() {
+  async function retryDelivery(kind: keyof typeof deliveryRecovery) {
     if (!run) return
     setBusy(true)
     setError('')
     try {
-      setRun(await request<Run>(`/api/runs/${run.run_id}/jira/retry`, { method: 'POST' }))
+      setRun(await request<Run>(`/api/runs/${run.run_id}${deliveryRecovery[kind].path}`, { method: 'POST' }))
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not retry Jira creation')
+      setError(cause instanceof Error ? cause.message : 'Could not resume the run')
     } finally {
       setBusy(false)
     }
@@ -411,7 +449,9 @@ export default function App() {
   const needsApproval = run?.pending_action?.kind === 'requirements_approval'
   const lastError = run?.errors?.[run.errors.length - 1]
   const needsDesignApproval = run?.pending_action?.kind === 'design_approval'
-  const needsJiraApproval = run?.pending_action?.kind === 'jira_plan_approval'
+  const jiraApproval = run?.available_actions?.find(action => action.kind === 'jira_plan_approval')
+  const recovery = run?.available_actions?.find(action => action.kind !== 'jira_plan_approval')?.kind
+  const confirmedJira = run?.jira_issue_map ?? run?.jira_partial_issue_map
   const needsArchitectureApproval = run?.pending_action?.kind === 'architecture_approval'
   const stageIndex: Record<string, number> = { requirements: 0, clarification: 0, design: 1, planning: 2, architecture: 2, coding: 3, verification: 4, github: 4, deployment: 5, complete: 5 }
   const activeStage = run ? (stageIndex[run.current_stage] ?? 0) : 0
@@ -421,7 +461,7 @@ export default function App() {
     <section className="hero">
       <div className="eyebrow"><span /> YOUR IDEA, ENGINEERED</div>
       <h1>From a spark to<br /><em>something real.</em></h1>
-      <p className="intro">Describe what you want to build. Follow every decision from product requirements to a tested, deployed application.</p>
+      <p className="intro">Describe what you want to build. Follow the reviews from product requirements through code and verification.</p>
       <div className="journey" aria-label="Build workflow">{stages.map((stage, index) => <div className="journey-step" key={stage}><span className={index === activeStage ? 'step-number active' : 'step-number'}>{String(index + 1).padStart(2, '0')}</span><span>{stage}</span>{index < stages.length - 1 && <b>—</b>}</div>)}</div>
       <form className="idea-card" onSubmit={startRun}>
         <label htmlFor="idea">WHAT WOULD YOU LIKE TO CREATE?</label>
@@ -504,27 +544,36 @@ export default function App() {
             <div><span className="jira-index">STORY {String(index + 1).padStart(2, '0')}</span><h4>{story.summary}</h4></div>
             <p>{story.description}</p>
             <RequirementList title="Acceptance criteria" values={story.acceptance_criteria} />
-            <div className="jira-tasks"><strong>Engineering tasks</strong>{story.tasks.map((task, taskIndex) => <div className="jira-task" key={`${taskIndex}-${task.summary}`}><strong>{task.summary}</strong><p>{task.description}</p><ul>{task.acceptance_criteria.map((criterion, criterionIndex) => <li key={`${criterionIndex}-${criterion}`}>{criterion}</li>)}</ul></div>)}</div>
+            <div className="jira-tasks"><strong>Engineering tasks</strong>{story.tasks.map((task, taskIndex) => <div className="jira-task" key={`${taskIndex}-${task.summary}`}>
+              <strong>{task.summary}</strong><p>{task.description}</p>
+              <ul>{task.acceptance_criteria.map((criterion, criterionIndex) => {
+                const evidence = task.acceptance_evidence?.[criterionIndex]
+                return <li key={evidence?.criterion_id ?? `${criterionIndex}-${criterion}`}>{criterion}
+                  {evidence && <small> · {evidenceLabels[evidence.evidence_type]} · {evidence.target}</small>}
+                </li>
+              })}</ul>
+            </div>)}</div>
           </article>)}
           <RequirementList title="Planning notes" values={run.jira_plan.planning_notes} />
-          {needsJiraApproval && <section className="review-panel jira-approval">
+          {jiraApproval && <section className="review-panel jira-approval">
             <h3>Review before creating Jira issues</h3>
-            <p>This will create one epic, {run.jira_plan.stories.length} stories, and their engineering subtasks in the configured sample project.</p>
-            {!run.integrations?.jira_configured && <p className="integration-notice">Jira is not configured yet. Add JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN, and JIRA_PROJECT_KEY to the backend .env, then restart it. The plan stays saved while you configure access.</p>}
-            <label className="question"><strong>Request plan changes</strong><small>Explain any scope or acceptance-criteria changes.</small><textarea value={feedback} onChange={event => setFeedback(event.target.value)} placeholder="Optional unless requesting changes" /></label>
-            <div className="approval-actions"><button className="action-button" disabled={busy || !run.integrations?.jira_configured} onClick={() => decideJiraPlan('approved')}>Approve and create Jira issues</button><button className="secondary-button" disabled={busy || !feedback.trim()} onClick={() => decideJiraPlan('changes_requested')}>Request changes</button><button className="text-button" disabled={busy} onClick={() => decideJiraPlan('rejected')}>Reject plan</button></div>
+            <p>This will create one epic, {run.jira_plan.stories.length} stories, and their engineering subtasks in Jira project <code>{run.jira_project_key}</code>.</p>
+            {!run.integrations?.jira_configured && <p className="integration-notice">Jira is not configured yet. Add JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN, and JIRA_PROJECT_KEY to the .env file in the repository root, then restart the API. The plan stays saved while you configure access.</p>}
+            {run.integrations?.jira_destination_changed && <p className="integration-notice">The Jira destination changed after this plan was drafted. Request a plan revision or restore the original destination.</p>}
+            {(run.jira_plan_revision_count ?? 0) < 2 && <label className="question"><strong>Request plan changes</strong><small>{run.integrations?.jira_revision_help ?? 'Explain any scope or acceptance-criteria changes.'}</small><textarea value={feedback} onChange={event => setFeedback(event.target.value)} placeholder="Optional unless requesting changes" /></label>}
+            <div className="approval-actions"><button className="action-button" disabled={busy || !run.integrations?.jira_configured || run.integrations.jira_destination_changed} onClick={() => decideJiraPlan('approved')}>Approve and create Jira issues</button>{(run.jira_plan_revision_count ?? 0) < 2 && <button className="secondary-button" disabled={busy || !feedback.trim()} onClick={() => decideJiraPlan('changes_requested')}>Request changes</button>}<button className="text-button" disabled={busy} onClick={() => decideJiraPlan('rejected')}>Reject plan</button></div>
           </section>}
         </section>}
 
-        {run.jira_issue_map && <section className="jira-panel jira-created">
-          <div className="eyebrow">JIRA ISSUES CREATED · {run.jira_issue_map.issue_count} ITEMS</div>
-          <h3>Project {run.jira_issue_map.project_key}</h3>
-          <JiraIssueLink baseUrl={run.jira_issue_map.jira_base_url} issue={run.jira_issue_map.epic} label="EPIC" />
-          {run.jira_issue_map.stories.map((story, index) => <article className="jira-created-story" key={story.key}>
-            <JiraIssueLink baseUrl={run.jira_issue_map!.jira_base_url} issue={story} label={`STORY ${String(index + 1).padStart(2, '0')}`} />
-            {story.tasks?.map(task => <JiraIssueLink key={task.key} baseUrl={run.jira_issue_map!.jira_base_url} issue={task} label="TASK" />)}
+        {confirmedJira?.issue_count ? <section className="jira-panel jira-created">
+          <div className="eyebrow">{run.jira_issue_map ? 'JIRA ISSUES CREATED' : 'CONFIRMED JIRA ISSUES SO FAR'} · {confirmedJira.issue_count} ITEMS</div>
+          <h3>Project {confirmedJira.project_key}</h3>
+          {confirmedJira.epic && <JiraIssueLink baseUrl={confirmedJira.jira_base_url} issue={confirmedJira.epic} label="EPIC" />}
+          {confirmedJira.stories.map((story, index) => <article className="jira-created-story" key={story.key}>
+            <JiraIssueLink baseUrl={confirmedJira.jira_base_url} issue={story} label={`STORY ${String(index + 1).padStart(2, '0')}`} />
+            {story.tasks?.map(task => <JiraIssueLink key={task.key} baseUrl={confirmedJira.jira_base_url} issue={task} label="TASK" />)}
           </article>)}
-        </section>}
+        </section> : null}
 
         {run.architecture && <section className="review-panel">
           <div className="eyebrow">TECHNICAL ARCHITECTURE</div>
@@ -547,9 +596,9 @@ export default function App() {
           <h3>{run.coding_task_index ?? 0} of {run.coding_tasks.length} Jira tasks implemented</h3>
           {run.coding_workspace_path && <p>Isolated workspace: <code>{run.coding_workspace_path}</code></p>}
           <ol>{run.coding_tasks.map(task => <li key={task.jira_task_key}><code>{task.jira_task_key}</code> {task.summary} — {task.status.replaceAll('_', ' ')}{task.implementation_summary ? `: ${task.implementation_summary}` : ''}</li>)}</ol>
-          {run.coding_results?.map(result => <div className="requirement-list" key={result.jira_task_key}><strong>{result.jira_task_key}: {result.summary}</strong><p>{result.retrieval ?? 'RAG'} retrieved context from {result.retrieved_sources?.length ?? 0} file(s), indexing {result.indexed_chunks ?? 0} code chunk(s).</p>{result.retrieved_sources?.map(source => <p key={`${result.jira_task_key}-${source.path}`}><code>{source.path}:{source.start_line}-{source.end_line}</code> · relevance {source.score.toFixed(2)}</p>)}<ul>{result.files.map(file => <li key={file.path}><code>{file.path}</code> — {file.purpose}</li>)}</ul></div>)}
-          {run.status === 'failed' && run.next_nodes?.includes('code_next_task') && (run.retry_counts?.coding ?? 0) < 2 && <button className="secondary-button retry-button" disabled={busy} onClick={retryCoding}>{busy ? 'Retrying…' : 'Retry current coding task'}</button>}
-          {run.status === 'failed' && run.next_nodes?.includes('code_next_task') && (run.retry_counts?.coding ?? 0) >= 2 && (run.retry_counts?.coding_recoveries ?? 0) < 1 && <>
+          {run.coding_results?.map(result => <div className="requirement-list" key={result.jira_task_key}><strong>{result.jira_task_key}: {result.summary}</strong><p>{result.retrieval ?? 'RAG'} retrieved context from {result.retrieved_sources?.length ?? 0} file(s), indexing {result.indexed_chunks ?? 0} code chunk(s).</p>{result.retrieved_sources?.map(source => <p key={`${result.jira_task_key}-${source.path}`}><code>{source.path}:{source.start_line}-{source.end_line}</code>{source.score != null && ` · relevance ${source.score.toFixed(2)}`}</p>)}<ul>{result.files.map(file => <li key={file.path}><code>{file.path}</code> — {file.purpose}</li>)}</ul></div>)}
+          {recovery === 'retry_coding' && <button className="secondary-button retry-button" disabled={busy} onClick={retryCoding}>{busy ? 'Retrying…' : 'Retry current coding task'}</button>}
+          {recovery === 'recover_coding' && <>
             <p>Automated retries are exhausted. After checking the backend error and API billing, you can authorize one recovery attempt for this task. It may use API credits.</p>
             <button className="secondary-button retry-button" disabled={busy} onClick={recoverCoding}>{busy ? 'Resuming…' : 'Resume after investigation'}</button>
           </>}
@@ -559,16 +608,16 @@ export default function App() {
         {run.status === 'completed' && run.current_stage === 'coding' && <section className="review-panel">
           <div className="eyebrow">MILESTONE 6 · TEST AND REVIEW</div>
           <h3>Coding is complete. Verify the saved workspace.</h3>
-          <p>This runs the project’s configured tests, lint, type-check and build scripts, then reviews implementation evidence against the Jira task criteria. It does not regenerate code. Project scripts execute under the backend account; review the generated project first. If an OpenAI API key is configured, criteria review may use API credits.</p>
+          <p>This runs the project’s configured checks in disposable containers, then compares the results and source files with the Jira acceptance criteria. Criteria review may use API credits when OpenAI is configured.</p>
           <button className="action-button" disabled={busy} onClick={() => runVerification()}>{verifying ? 'Running checks…' : 'Run tests and review'}</button>
         </section>}
         {run.verification_results && <section ref={verificationPanel} className="review-panel verification-panel">
-          <div className="eyebrow">{run.verification_after_setup || run.wordpress_setup?.first_check || verifying ? 'PREVIOUS VERIFICATION' : 'VERIFICATION'} · {run.verification_results.status.replaceAll('_', ' ')}</div>
+          <div className="eyebrow">{run.verification_after_setup || run.wordpress_setup?.first_check || verifying ? 'PREVIOUS VERIFICATION' : 'VERIFICATION'} · {verificationStatusLabels[run.verification_results.status] ?? run.verification_results.status.replaceAll('_', ' ')}</div>
           {run.verification_after_setup && !verifying && <div role="status" className="requirement-list">
             <strong>Frontend setup is ready</strong>
             <p>The report below predates setup. Install the dependencies in a second terminal, then select “Verify frontend setup”.</p>
             <pre>{`cd '${run.frontend_setup_path?.replaceAll("'", "'\\''")}'
-npm install`}</pre>
+npm install --ignore-scripts`}</pre>
           </div>}
           {run.verification_after_setup && <button className="action-button" disabled={busy} onClick={() => runVerification(true)}>{verifying ? (step || 'Running checks…') : 'Verify frontend setup'}</button>}
           {run.wordpress_setup && <div className="requirement-list">
@@ -577,7 +626,7 @@ npm install`}</pre>
             {run.wordpress_setup.order_check_pending && <p>Test a cart quantity change and the stock balance after processing a guest order in a temporary shop.</p>}
             <p>The smoke test parses PHP, activates the theme in a temporary WordPress site and renders its home page. Checkout and email delivery need separate tests.</p>
             {!run.wordpress_setup.ready && <>
-              <p>Run this once in a second terminal to install the verification tool.</p>
+              <p>Start Docker and build the verification image, then return here to run the theme checks.</p>
               <pre>{run.wordpress_setup.install_command}</pre>
             </>}
             {run.verification_results.status !== 'passed' && (run.wordpress_setup.first_check || (run.retry_counts?.verification ?? 0) < 2) &&
@@ -610,9 +659,13 @@ npm install`}</pre>
             <button className="secondary-button" disabled={busy} onClick={() => updateEvidence('evidence')}>{verificationAction === 'evidence' ? 'Updating evidence…' : 'Update acceptance evidence'}</button>
           </div>}
           {run.verification_results.source_evidence_note && <p role="status">{run.verification_results.source_evidence_note}</p>}
-          {run.acceptance_criteria_results?.length ? run.acceptance_criteria_results.map((item, index) => <div className="requirement-list" key={`${item.jira_task_key}-${index}`}>
+          {run.acceptance_criteria_results?.length ? run.acceptance_criteria_results.map((item, index) => <div className="requirement-list" key={`${item.jira_task_key}-${item.criterion_id ?? index}`}>
             {Boolean(item.evidence_checks?.length) && <small>Runtime evidence · {item.evidence_checks?.join(', ')}</small>}
-            <strong><code>{item.jira_task_key}</code> · {item.status.replaceAll('_', ' ')}</strong><p>{item.criterion}</p><small>{item.explanation}</small>{item.evidence_paths.length > 0 && <p>Evidence: {item.evidence_paths.map(path => <code key={path}>{path} </code>)}</p>}
+            {item.evidence_type && <small>{evidenceLabels[item.evidence_type]} · {item.target}</small>}
+            <strong><code>{item.jira_task_key}</code> · {criterionStatusLabel(item)}</strong><p>{item.criterion}</p><small>{item.explanation}</small>
+            {Boolean(item.evidence_snippets?.length) ? <details><summary>Show cited source</summary>
+              {item.evidence_snippets?.map((excerpt, index) => <div key={`${excerpt.path}-${index}`}><code>{excerpt.path}</code><pre>{excerpt.quote}</pre></div>)}
+            </details> : item.evidence_paths.length > 0 && <p>Evidence: {item.evidence_paths.map(path => <code key={path}>{path} </code>)}</p>}
           </div>) : <p>No Jira acceptance criteria were available for automated review.</p>}
           {run.verification_results.criteria_review_reason && <p>{run.verification_results.criteria_review_reason}</p>}
           {run.verification_results.status !== 'passed' && run.current_stage === 'verification' && !run.frontend_setup_path && run.verification_results.frontend_bootstrap_available && <div className="requirement-list">
@@ -621,10 +674,10 @@ npm install`}</pre>
             <button className="secondary-button" disabled={busy} onClick={createFrontendScaffold}>{verificationAction === 'setup' ? 'Adding setup…' : 'Add frontend project setup'}</button>
           </div>}
           {run.verification_results.status !== 'passed' && !run.verification_after_setup && !run.wordpress_setup && (run.retry_counts?.verification ?? 0) < 2 && <button className="secondary-button retry-button" disabled={busy} onClick={() => runVerification(true)}>{verifying ? (step || 'Running checks…') : 'Rerun checks after reviewing'}</button>}
-          {run.verification_results.status === 'passed' && <p className="completion-note">Tests passed and acceptance criteria are supported by the reviewed evidence.</p>}
+          {run.verification_results.status === 'passed' && <p className="completion-note">Checks passed and each acceptance criterion has recorded evidence.</p>}
         </section>}
         {run.status === 'completed' && !run.jira_issue_map && <p className="completion-note">Design approved. This run is ready for Jira planning.</p>}
-        {run.status === 'failed' && run.next_nodes?.includes('create_jira_issues') && <button className="secondary-button retry-button" disabled={busy || !run.integrations?.jira_configured} onClick={retryJira}>{busy ? 'Retrying…' : 'Retry Jira creation'}</button>}
+        {(recovery === 'retry_jira_plan' || recovery === 'retry_jira_creation' || recovery === 'retry_architecture') && <button className="secondary-button retry-button" disabled={busy || (recovery === 'retry_jira_creation' && !run.integrations?.jira_configured)} onClick={() => retryDelivery(recovery)}>{busy ? 'Retrying…' : recovery === 'retry_jira_creation' && lastError?.code === 'JIRA_OUTCOME_UNKNOWN' ? 'Reconcile Jira issues' : deliveryRecovery[recovery].label}</button>}
         {run.status === 'failed' && run.pending_action?.kind !== 'retry_design' && <p className="error" role="alert">{lastError?.message ?? 'The workflow failed. Review its error details before continuing.'}</p>}
       </section>}
     </section>

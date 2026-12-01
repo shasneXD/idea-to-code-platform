@@ -18,6 +18,7 @@ services:
     environment:
       APP_ENV: development
       IDEA_TO_CODE_COMPOSE: "1"
+      IDEA_TO_CODE_VERIFICATION_BROKER: http://verifier:8001
       CHECKPOINT_BACKEND: postgres
       WEB_ORIGIN: http://localhost:5173
       DATABASE_URL: postgresql://idea:idea@db:5432/idea_to_code
@@ -26,6 +27,7 @@ services:
       CODING_WORKSPACE_ROOT: ${CODING_WORKSPACE_ROOT:-/app/.idea-to-code/workspaces}
       CODING_VECTOR_ROOT: ${CODING_VECTOR_ROOT:-/app/.idea-to-code/vectors}
       CODING_EMBEDDING_MODEL: ${CODING_EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      CODING_RETRIEVAL_MODE: ${CODING_RETRIEVAL_MODE:-vector}
       JIRA_BASE_URL: ${JIRA_BASE_URL:-https://snehaworkmail1998.atlassian.net}
       JIRA_EMAIL: ${JIRA_EMAIL:-}
       JIRA_API_TOKEN: ${JIRA_API_TOKEN:-}
@@ -34,12 +36,33 @@ services:
       JIRA_ISSUE_TYPE_STORY: ${JIRA_ISSUE_TYPE_STORY:-Story}
       JIRA_ISSUE_TYPE_TASK: ${JIRA_ISSUE_TYPE_TASK:-Subtask}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - coding_state:/app/.idea-to-code
+    networks:
+      - default
+      - verification
     depends_on:
       db:
         condition: service_healthy
+      verifier:
+        condition: service_started
+
+  verifier:
+    image: idea-to-code-verification:local
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.verification
+    environment:
+      IDEA_TO_CODE_VERIFICATION_IMAGE: idea-to-code-verification:local
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - verification
 
   web:
     image: node:20-alpine
@@ -51,7 +74,7 @@ services:
     environment:
       VITE_API_URL: http://localhost:8000
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     depends_on:
       - api
 
@@ -59,3 +82,7 @@ volumes:
   postgres_data:
   web_node_modules:
   coding_state:
+
+networks:
+  verification:
+    internal: true

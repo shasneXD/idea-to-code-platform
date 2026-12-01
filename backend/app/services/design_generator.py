@@ -9,6 +9,7 @@ from openai import BadRequestError
 from pydantic import BaseModel, Field
 
 from app.config import settings
+from app.services.requirements_generator import excludes_online_payments, storefront_order_scope
 from app.workflow.design import (
     DesignSection,
     DesignSpec,
@@ -34,24 +35,21 @@ class LocalDesignGenerator:
     """Create an explicit, reviewable design proposal without inventing business facts."""
 
     def generate(self, *, idea: str, requirements: dict, feedback: str = "") -> DesignSpec:
-        source = " ".join(
-            [
-                idea,
-                *requirements.get("users", []),
-                *requirements.get("functional_requirements", []),
-                *requirements.get("pages_and_features", []),
-            ]
-        )
-        words = source.casefold()
+        approved_scope = "\n".join([
+            *requirements.get("functional_requirements", []),
+            *requirements.get("pages_and_features", []),
+        ])
+        words = "\n".join([idea, *requirements.get("users", []), approved_scope]).casefold()
         is_candle = any(word in words for word in ("candle", "candles", "wax"))
         is_flower = any(word in words for word in ("flower", "florist", "bouquet"))
-        ecommerce = any(
-            word in words
-            for word in ("buy", "purchase", "order", "checkout", "cart", "transaction", "payment")
-        )
+        order_scope = storefront_order_scope(approved_scope)
+        if order_scope == "unspecified":
+            order_scope = storefront_order_scope(words)
+        ecommerce = order_scope == "checkout"
+        contact_orders = order_scope == "contact"
         wants_wishlist = "wishlist" in words or "wish list" in words
         wants_account = any(word in words for word in ("login", "log in", "sign up", "signup", "account"))
-        order_email = any(word in words for word in ("email", "order id", "confirmation"))
+        order_email = ecommerce and any(word in words for word in ("email", "order id", "confirmation"))
 
         product = "candles" if is_candle else "bouquets" if is_flower else "products"
         pages = [
@@ -60,7 +58,7 @@ class LocalDesignGenerator:
                 title="Home",
                 purpose="Introduce the business and direct visitors to the requested product experience.",
                 sections=[
-                    DesignSection(name="Header", purpose="Orient visitors and provide primary navigation.", components=["Brand mark", "Primary navigation", "Cart or contact action"]),
+                    DesignSection(name="Header", purpose="Orient visitors and provide primary navigation.", components=["Brand mark", "Primary navigation", "Cart action" if ecommerce else "Contact action"]),
                     DesignSection(name="Hero", purpose="State the shop value proposition and main action.", components=["Headline", "Supporting copy", "Primary call to action"]),
                     DesignSection(name="Featured collection", purpose=f"Preview {product} and link to the catalog.", components=["Product cards", "Collection link"]),
                     DesignSection(name="Footer", purpose="Provide secondary navigation and shop contact details.", components=["Contact details", "Policy links"]),
@@ -75,7 +73,7 @@ class LocalDesignGenerator:
         ]
         open_questions: list[str] = []
 
-        if ecommerce or any(word in words for word in ("browse", "explore", "catalog", "shop")):
+        if ecommerce or contact_orders or any(word in words for word in ("browse", "explore", "catalog", "shop")):
             pages.append(
                 PageDesign(
                     id="catalog",
@@ -83,7 +81,7 @@ class LocalDesignGenerator:
                     purpose=f"Let visitors explore available {product}.",
                     sections=[
                         DesignSection(name="Catalog controls", purpose="Help visitors scan and narrow the catalog.", components=["Search", "Category filters"]),
-                        DesignSection(name="Product grid", purpose=f"Display available {product}.", components=["Product image", "Name and price", "Availability", "Product action"]),
+                        DesignSection(name="Product grid", purpose=f"Display available {product}.", components=["Product image", "Name and price", "Availability", "Ask about this product" if contact_orders else "Product action"]),
                     ],
                 )
             )
@@ -120,8 +118,27 @@ class LocalDesignGenerator:
                     completion="A confirmation view shows the order reference and next steps.",
                 )
             )
-            if not any(word in words for word in ("stripe", "paypal", "payment provider", "payment gateway")):
+            if not excludes_online_payments(words) and not any(
+                word in words for word in ("stripe", "paypal", "payment provider", "payment gateway")
+            ):
                 open_questions.append("Which payment method or provider should be used, if online payment is required?")
+        if contact_orders:
+            pages.append(PageDesign(
+                id="contact",
+                title="Contact",
+                purpose="Help visitors request an order through the shop’s approved contact channel.",
+                sections=[DesignSection(
+                    name="Order inquiry",
+                    purpose="Give customers a clear way to contact the shop about selected products.",
+                    components=["Shop contact details", "Contact form" if "contact form" in words else "Contact action"],
+                )],
+            ))
+            navigation.append("Contact")
+            flows.append(UserFlow(
+                name="Browse and request an order",
+                steps=["Open Shop", "Choose a product", "Contact the shop about the order"],
+                completion="The customer can send an order inquiry through the shop’s contact channel.",
+            ))
         if wants_wishlist:
             pages.append(
                 PageDesign(
@@ -206,7 +223,7 @@ class LocalDesignGenerator:
             user_flows=flows,
             responsive_behavior=ResponsiveBehavior(
                 mobile="Use a single-column layout, compact menu, large touch targets, and stacked product cards.",
-                tablet="Use a two-column product grid and keep checkout fields in a readable single column.",
+                tablet="Use a two-column product grid and keep form fields in a readable single column.",
                 desktop="Use a centered content width, persistent primary navigation, and a three-column product grid where space allows.",
             ),
             design_system=DesignSystem(

@@ -1,0 +1,22 @@
+FROM node:24-bookworm-slim AS node
+FROM docker:28-cli AS docker
+FROM python:3.12-slim
+
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+COPY --from=docker /usr/local/bin/docker /usr/local/bin/docker
+
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && groupadd --gid 65532 verifier \
+    && useradd --uid 65532 --gid 65532 --home-dir /scratch/home --no-create-home --no-log-init verifier \
+    && pip install --no-cache-dir 'pytest>=8.3,<9.0' 'pytest-asyncio>=0.24,<2.0' 'ruff>=0.7,<1.0' \
+    && npm install --ignore-scripts --no-audit --no-fund --prefix /opt/wordpress @wp-playground/cli@3.1.65
+
+# Seed the pinned WordPress core used by the feature-networking-disabled smoke test.
+RUN mkdir -p /opt/wordpress/.wordpress-playground \
+    && python -c 'import urllib.request; urllib.request.urlretrieve("https://wordpress.org/wordpress-7.1.5.zip", "/opt/wordpress/.wordpress-playground/custom-3c939f69.zip")' \
+    && echo 'cd44160a3fcce179fe170331132fcfc05e84e2f9284e2aad38df2aea6edaeab1  /opt/wordpress/.wordpress-playground/custom-3c939f69.zip' | sha256sum -c -
+
+COPY app/services/verification_worker.py /opt/verification/worker.py
+ENTRYPOINT ["python", "/opt/verification/worker.py"]
+CMD ["broker"]

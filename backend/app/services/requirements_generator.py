@@ -4,12 +4,52 @@ import json
 import logging
 import re
 from time import perf_counter
-from typing import Protocol
+from typing import Literal, Protocol
 
 from app.config import settings
 from app.workflow.requirements import ClarificationQuestion, RequirementsDraft
 
 logger = logging.getLogger(__name__)
+
+ONLINE_PAYMENTS_EXCLUDED = "Online payments are not included in the MVP."
+_NO_ONLINE_PAYMENTS = re.compile(
+    r"\b(?:(?:no|without|exclude)\s+(?:online\s+)?payments?"
+    r"|(?:online\s+)?payments?\s+(?:(?:is|are)\s+)?(?:not\s+(?:included|supported|required)|excluded))\b",
+    re.IGNORECASE,
+)
+_CONTACT_ORDER = re.compile(
+    r"\b(?:(?:contact|call|message|email)\b[^.!?;\n]{0,60}\b(?:orders?|bouquets?)"
+    r"|(?:orders?|ordering)\s+(?:by|via|through)\s+(?:(?:a|the)\s+)?(?:contact form|phone|email|whatsapp)"
+    r"|request\s+(?:an?\s+)?(?:orders?|bouquets?))\b",
+    re.IGNORECASE,
+)
+_WEBSITE_ORDER = re.compile(
+    r"\b(?:checkout|cart|(?:place|submit|request)\s+(?:an?\s+)?orders?\s+"
+    r"(?:online|(?:on|through)\s+(?:the\s+)?(?:website|site)))\b",
+    re.IGNORECASE,
+)
+_NO_CHECKOUT = re.compile(
+    r"\b(?:(?:no|without|exclude|skip)\s+(?:(?:an?|the|online)\s+)?"
+    r"(?:cart|checkout)(?:\s+(?:and|or)\s+(?:cart|checkout))?"
+    r"|(?:cart|checkout)\s+(?:(?:is|are)\s+)?(?:not\s+(?:included|supported|required)|excluded))\b",
+    re.IGNORECASE,
+)
+
+
+def excludes_online_payments(scope: str) -> bool:
+    return bool(_NO_ONLINE_PAYMENTS.search(scope))
+
+
+def storefront_order_scope(scope: str) -> Literal["checkout", "contact", "unspecified"]:
+    """Distinguish the contact route from order submission in the local fallback."""
+    positive_scope = _NO_CHECKOUT.sub("", _NO_ONLINE_PAYMENTS.sub("", scope))
+    if _WEBSITE_ORDER.search(positive_scope):
+        return "checkout"
+    if _CONTACT_ORDER.search(positive_scope):
+        return "contact"
+    if re.search(r"\b(?:buy|purchase|orders?|transactions?|payments?)\b", positive_scope, re.IGNORECASE):
+        return "checkout"
+    return "unspecified"
 
 
 class RequirementsGenerator(Protocol):
@@ -119,20 +159,32 @@ class LocalRequirementsGenerator:
         purchase = answers.get("purchase_flow", "").strip()
         extra_details = answers.get("fulfillment_and_brand", "").strip()
         confirmed_scope = f"{audience} {purchase} {extra_details}".casefold()
+        order_scope = storefront_order_scope(purchase)
+        if order_scope == "unspecified":
+            order_scope = storefront_order_scope(f"{audience}\n{purchase}\n{extra_details}")
+        contact_orders = order_scope == "contact"
+        no_online_payments = excludes_online_payments(confirmed_scope)
         extracted_features: list[str] = []
         feature_rules = [
             (r"\b(browse|explore|catalog|shop products)\b", "Customers can browse the product catalog."),
             (r"\b(wishlist|wish list)\b", "Customers can save products to a wishlist."),
             (r"\b(login|log in|sign.?up|account)\b", "Customers can create an account and sign in."),
-            (r"\b(buy|purchase|order|checkout|transaction)\b", "Customers can submit an order for selected products."),
-            (r"\b(order id|confirmation|confirm.*email|email.*order)\b", "Customers receive an order confirmation by email with an order reference."),
-            (r"\b(seller|shop owner)\b.*\b(email|notify|notification)\b|\b(email|notify|notification)\b.*\b(seller|shop owner)\b", "The seller receives an order notification email using a configured environment variable for the recipient address."),
         ]
+        if not contact_orders:
+            feature_rules.extend([
+                (r"\b(buy|purchase|orders?|cart|checkout|transactions?)\b", "Customers can submit an order for selected products."),
+                (r"\b(order id|confirmation|confirm.*email|email.*order)\b", "Customers receive an order confirmation by email with an order reference."),
+            ])
+        feature_rules.append(
+            (r"\b(seller|shop owner)\b.*\b(email|notify|notification)\b|\b(email|notify|notification)\b.*\b(seller|shop owner)\b", "The seller receives an order notification email using a configured environment variable for the recipient address.")
+        )
         for pattern, requirement in feature_rules:
             if re.search(pattern, confirmed_scope, re.IGNORECASE) and requirement not in extracted_features:
                 extracted_features.append(requirement)
-        if re.search(r"\b(no|without|exclude)\b.{0,24}\b(online )?payments?\b", confirmed_scope, re.IGNORECASE):
-            extracted_features.append("Online payments are not included in the MVP.")
+        if contact_orders and purchase and not _is_undecided(purchase):
+            extracted_features.append(purchase)
+        if no_online_payments:
+            extracted_features.append(ONLINE_PAYMENTS_EXCLUDED)
 
         if extracted_features:
             functional.extend(extracted_features)
@@ -165,7 +217,7 @@ class LocalRequirementsGenerator:
                 else "Additional constraints and preferences"
             )
 
-        if re.search(r"\b(buy|purchase|order|checkout|transaction)\b", confirmed_scope, re.IGNORECASE) and not re.search(
+        if order_scope == "checkout" and not no_online_payments and not re.search(
             r"\b(stripe|paypal|payment provider|payment gateway|cash on delivery|pay on delivery)\b",
             confirmed_scope,
             re.IGNORECASE,

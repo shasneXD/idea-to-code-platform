@@ -5,16 +5,16 @@
 | Layer | Responsibility | Implementation |
 |---|---|---|
 | Frontend | Idea intake, clarification, approvals, progress, artifacts, run history | React + TypeScript + Vite; REST initially, SSE progress later |
-| API | Authentication boundary, run CRUD, validation, event delivery | FastAPI + Pydantic |
+| API | Local run intake, validation, approval and recovery actions | FastAPI + Pydantic, with loopback defaults for the single-operator demo |
 | Orchestration | Stateful transitions, routing, checkpoints, interrupt/resume, bounded retries | LangGraph |
-| Persistence | Workflow checkpoints, normalized run data, audit events, idempotency keys | PostgreSQL; LangGraph Postgres checkpointer |
+| Persistence | Workflow checkpoints, audit events, Jira operation claims | SQLite for native runs and PostgreSQL for Compose |
 | Agent nodes | Focused structured reasoning tasks | LLM-backed requirements/design/planning/architecture/review nodes |
-| Integration services | Jira/GitHub/provider API operations | Typed service adapters; deterministic Python |
+| Integration services | Jira Cloud issue hierarchy | Deterministic REST adapter and durable item ledger |
 | Coding workspace | Read existing repo, edit task-scoped files, run checks | Ephemeral isolated Docker worker with resource/time limits |
-| Deployment | Build and deploy an approved artifact, health check | Provider adapter; Vercel for static/web prototype, extensible to AWS |
-| Observability | Run/node/tool/model spans, errors, latency, usage, decisions | Structured JSON logs + OpenTelemetry-compatible trace IDs |
+| Deployment (planned) | Publish and deploy an approved artifact, health check | Provider and GitHub interfaces reserved for future milestones |
+| Observability | Run events, failure codes, model latency and usage | Checkpointed workflow events and backend logs |
 
-The API does not execute generated code. A worker with a read-only base image and isolated writable workspace handles code and tests. Secrets are injected only into the specific adapter that needs them. Jira and GitHub are platform-level connections shared by every workflow run: the Jira project key `SCRUM` and GitHub owner `shasneXD` are defaults, each generated application gets its own issue hierarchy and repository, and project runs store only references to those resources. Jira API credentials are supplied in the local/deployment environment; they are never copied into generated projects.
+The API prepares a bounded snapshot of the selected workspace for verification. A disposable non-root worker runs the checks with an isolated writable directory and networking disabled. The internal Compose broker holds the Docker socket. The API and generated workload receive no socket mount. Jira uses one configured project connection for the local operator. A shared deployment would need authenticated run ownership and attributable approvals.
 
 ## 2. End-to-end flow
 
@@ -25,12 +25,12 @@ The API does not execute generated code. A worker with a read-only base image an
 5. The structured requirements are returned with open questions/assumptions visible. The graph pauses at a requirements approval interrupt; `POST /api/runs/{run_id}/requirements/approval` approves, requests bounded changes, or rejects the draft.
 6. After requirements approval, the design node produces validated pages/sections/components, navigation, user flows, responsive behavior, design tokens, UI states, assumptions, and open questions. A page preview is rendered in the UI.
 7. The graph pauses for a separate design approval. Approval gates Jira planning; change requests allow at most two automated revision passes.
-8. The Jira planning node converts approved requirements and design into a validated epic/story/task hierarchy. A Jira plan interrupt shows the complete plan and requires approval before writes.
-9. The Jira REST adapter searches for run-labeled issues, then creates the epic, stories parented to that epic, and subtasks parented to stories. Run-scoped labels reconcile interrupted/failed writes. User-triggered creation retries are bounded.
-10. The Technical Architect node maps the approved Jira engineering tasks to an ordered, typed implementation plan. A human approval interrupt gates code generation. The coding node processes a bounded queue sequentially: it scans safe text files in the current run workspace, chunks them with overlap, persists the vectors in a run-scoped embedded Qdrant store, and retrieves the most semantically relevant source chunks using the local FastEmbed `BAAI/bge-small-en-v1.5` model. Only retrieved snippets and complete files that fit the context budget are sent to the coding model. The model handles one task at a time; the filesystem adapter validates paths, secret-like content, file sizes, and existing-file provenance before atomically replacing individual files. The workspace, vector index, and task index persist between nodes; each task's summary, retrieved sources, changed paths, hashes, and model usage are recorded. Git branch/commit creation remains in Milestone 7.
-11. Review/test nodes run unit/integration tests, lint, type checks, and build in the isolated worker. Failed checks route to a task repair node up to the configured limit, then escalate.
-12. GitHub service creates/updates the repository, pushes the branch, opens a PR, and reads required checks. Human approval is required before consequential pushes/merges according to configured policy.
-13. After deployment approval, the provider adapter deploys, polls status, performs a health check, then returns the URL. Failures route to diagnosis; no failed deployment is marked successful.
+8. The Jira planning node drafts the hierarchy and assigns stable engineering-criterion IDs, targets, and required evidence. The decision must carry the pending approval ID and artifact digest. The API serializes approval and retry mutations per run and checks the identity against the current checkpoint before resuming. A stale decision returns 409.
+9. Before each Jira POST, the adapter claims the item in a durable operation table. It stores confirmed issue keys and retains uncertain claims for reconciliation by stable Jira labels and the expected parent. An uncertain claim can be checked again as Jira search catches up. Architecture recovery starts at the architecture node and preserves confirmed Jira issues.
+10. Architecture approval gates the sequential coding queue. The coding node inventories file paths and sizes, ranks candidates before reading within the context budget, and optionally refines the selection with local vectors. Each task stages its complete proposed change set and file hashes in a durable journal. A retry reconciles its staged changes before calling the coding model again. The graph stores the task result and advances the cursor after the changes are applied.
+11. The operator explicitly starts verification. The worker runs configured tests, lint, type checks, builds, or supported WordPress checks in disposable containers. Command results and runtime observations settle typed criteria where possible. Source criteria can go to the model for interpretation, and claims that require human confirmation remain `unclear`.
+12. **Planned** GitHub repository publication, branch, PR, and checks.
+13. **Planned** Deployment approval, provider execution, health checks, and hosted URL.
 
 The UI subscribes to run events (SSE planned after the first vertical slice) and also supports polling. The browser stores the active run ID and restores the checkpoint through the API on refresh. Local API runs use a permission-restricted SQLite checkpoint; Docker Compose uses Postgres. A one-time `/api/runs/import` endpoint migrates an explicitly approved Milestone 3 response into the new graph and resumes at Jira planning.
 
@@ -43,7 +43,7 @@ The implementation starts with `backend/app/workflow/state.py`. It is intentiona
 | Identity/input | `run_id`, `idea`, `constraints`, `created_at`, `idempotency_key` |
 | Product | `clarification_questions`, `clarification_answers`, `clarification_round`, `requirements`, `requirements_approved`, `requirements_feedback`, `requirements_revision_count`, `approval_decision` |
 | Design/architecture | `design_spec`, `design_approved`, `architecture`, `architecture_approved` |
-| Planning | `jira_project_key`, `jira_plan`, `jira_plan_approved`, `jira_plan_feedback`, `jira_plan_revision_count`, `jira_issue_map`, `stories`, `engineering_tasks` |
+| Planning | `jira_project_key`, `jira_plan`, `jira_plan_feedback`, `jira_plan_revision_count`, `jira_issue_map`, `jira_partial_issue_map`, Jira approval request and decision history |
 | Coding | `implementation_plan`, `coding_tasks`, `coding_task_index`, `coding_workspace_path`, `coding_results` (retrieved sources and file hashes), `workspace`, `generated_files`, `repository`, `branch`, `commits`, `pull_request` |
 | Verification | `test_results`, `lint_results`, `typecheck_results`, `build_result`, acceptance-criteria coverage, `verification_results`, optional `frontend_setup_path` |
 | Release | `deployment_approval`, `deployment`, `health_check` |
@@ -63,8 +63,8 @@ Large file contents and tool logs belong in object storage/workspace; state stor
 | `draft_design` | OpenAI Structured Outputs + Pydantic validation; deterministic fallback | Produce navigation, page/section/component specs, user flows, responsive behavior, design tokens, states/errors, assumptions, and open questions |
 | `prepare_design_approval` / `approve_design` | Deterministic + LangGraph interrupt | Present the design preview; approve, reject, or request bounded changes |
 | `draft_jira_plan` | OpenAI Structured Outputs + Pydantic; deterministic fallback | Create an epic, bounded stories, acceptance criteria, and engineering tasks from approved requirements/design |
-| `prepare_jira_approval` / `approve_jira_plan` | Deterministic + LangGraph interrupt | Show the Jira plan; approve, reject, or request bounded revisions before external writes |
-| `create_jira_issues` | Deterministic Jira REST tool node | Reconcile run labels then create epic, stories, and subtasks sequentially; persist issue keys |
+| `prepare_jira_approval` / `approve_jira_plan` | Deterministic + LangGraph interrupt | Bind each decision to the current approval ID and Jira plan digest |
+| `create_jira_issues` | Deterministic Jira REST tool node | Claim each item, create the hierarchy, and reconcile uncertain results using labels and parent keys |
 | `design_rejected` / terminal routing | Deterministic | Record decision or stop after rejection/revision limit |
 | `draft_architecture` | OpenAI Structured Outputs when configured; deterministic stack policy without a key | Choose project boundaries, storage/testing decisions, structure, and exact Jira task sequence |
 | `approve_architecture` | Human interrupt | Review the technical plan before paying for code generation |
@@ -75,28 +75,25 @@ Large file contents and tool logs belong in object storage/workspace; state stor
 | `verify_generated_code` | Deterministic runner + optional OpenAI review | Discover nested project roots, run configured checks, scan for likely secrets, and compare each Jira acceptance criterion against supplied source evidence |
 | `verification/frontend-scaffold` | Deterministic workspace tool | Add missing React/Vite entrypoint, navigation shell, and test/build configuration without replacing generated pages; dependency installation remains a user action |
 | `verification/start` and `verification/retry` | Human-triggered API resume | Run or rerun checks without restarting earlier workflow nodes; cap reruns at two |
-| `github_publish` | Deterministic API node | Branch/commits/PR/checks; idempotent operation keys |
-| `approve_deploy` | Human interrupt | Explicit release approval |
-| `deploy` / `health_check` | Deterministic API nodes | Deploy, poll, verify URL; diagnose failures |
-| `complete` / `failed` | Deterministic | Terminal result and final event |
+| GitHub publication and deployment | Planned | Publication, release approval, provider execution, and health checks |
 
 Conditional edges route based on missing answers and approval decisions. Requirements, design, and Jira plan generation each retry at most once after a model error; clarification rounds and human-requested revisions are capped at two per artifact. A persistent checkpointer enables resume using `run_id` as the thread ID. Local development uses `SqliteSaver`; Docker Compose uses `PostgresSaver`. `MemorySaver` is reserved for tests and explicit ephemeral development. API state reads come from the graph checkpoint, not a separate process-local run map.
 
 ## 5. Integrations and tool policy
 
 - **LLM:** provider interface returning Pydantic-validated structured output; per-node timeouts, token ceilings, redacted prompts/logs, and usage accounting.
-- **Jira:** Jira Cloud REST v3 adapter for epic/story/subtask create and search; shared project allowlist; deterministic run/item labels; bounded retry after transient transport/429/5xx errors; checkpoint-resumable reconciliation. No write occurs until the full issue plan is approved. User-facing API errors omit raw request and account data.
-- **GitHub:** GitHub REST adapter for repo/branch/commit/PR/checks; fine-grained token, repository allowlist, secret scanning, and human-gated publication.
+- **Jira:** The REST v3 adapter uses stable item labels, durable claims, and parent checks. An ambiguous create stays in reconciliation until the existing key is confirmed or an operator investigates. Runs approved before the operation ledger also reconcile existing issue labels and pause when the next item is missing. Recovery responses carry typed `available_actions` for the actual pending stage.
+- **GitHub (planned):** Repository, branch, commit, PR, and check operations with human-gated publication.
 - **Coding RAG:** Qdrant embedded persistent storage scoped by run ID; FastEmbed CPU inference using an open model; no embedding API key or remote vector database required. The index stays on the local disk and is mounted on the Docker persistent volume. Indexing skips hidden/secret paths, dependency/build directories, lockfiles, and high-confidence credential-like files. Context is bounded and source metadata is attached to each result.
-- **Execution:** one task at a time in a no-privilege, network-restricted worker; fixed allowlisted commands, CPU/memory/time limits, output truncation, no Docker socket mount.
-- **Deployment:** provider adapter with approval, build provenance, status polling, health check, and rollback metadata.
+- **Execution:** Fixed command selection, per-job containers with no network or host mounts, CPU, memory, process and time limits, and bounded streamed log tails.
+- **Deployment (planned):** Provider adapter with approval, status polling, and health checks.
 - **MCP:** not needed for the first version. Internal typed service interfaces are simpler and safer for fixed integrations. Add an MCP server only when these capabilities must be exposed interoperably to multiple independent clients/agents; it should reuse the same service layer and authorization checks.
 
 ## 6. Reliability, security, and observability
 
-- Postgres stores checkpoints, run metadata, event history, approvals, and integration idempotency records.
-- Each external create/publish/deploy action records intent before execution and reconciliation data after execution.
-- Resume uses the same thread/run ID; nodes are written to be idempotent and state updates are append/merge-safe.
+- SQLite or PostgreSQL stores workflow checkpoints and Jira item operations in separate transactions. The coding workspace journal records file changes independently of either database transaction.
+- Jira stores the operation claim before sending a create and the confirmed key afterward. Workspace recovery resumes the exact staged task after an interrupted batch.
+- Resume uses the same thread ID and public run ID. Jira decisions use an append-only request and decision history.
 - Human approvals are explicit state records with actor, timestamp, scope, and artifact hash; edits invalidate downstream approvals.
 - Credentials use environment or secret manager injection, never prompt/state/repository contents. `.env` is ignored; sample file contains blanks only.
 - Log `run_id`, `node`, `attempt`, `tool`, duration, result, and provider request IDs. Track model usage/cost when returned; redact credentials, user secrets, and sensitive source data.
@@ -108,10 +105,10 @@ Conditional edges route based on missing answers and approval decisions. Require
 2. **Idea → requirements** — OpenAI structured-output adapter, no-key fallback, clarification loop, validated requirements, approval interrupt, resumable run APIs. (Complete)
 3. **Requirements → design** — structured design, page previews, states/responsive specs, separate approval interrupt, and bounded revisions. (Complete)
 4. **Design → Jira** — structured plan, review gate, Jira Cloud REST adapter, shared `SCRUM` project, issue dedupe, epic/story/subtask hierarchy, mocked integration tests. (Complete)
-5. **Jira task → generated code** — architecture plan, workspace abstraction, repository-aware task loop. (Current)
+5. **Jira task → generated code** — architecture plan, workspace journal, repository-aware task loop. (Complete)
 6. **Testing + acceptance review** — configured checks, source-based Jira criteria review, secret-pattern scan, checkpointed results, bounded human-triggered reruns. (Complete)
 7. **GitHub** — repository/branch/commit/PR/check integration and approval gates.
 8. **Deployment** — provider adapter, deploy approval, status/health checks and failure handling.
 9. **Complete UI + observability** — event stream, review screens, run history, trace/cost views, polish.
 
-Verification is an explicit user action because it executes the generated project's configured scripts. The runner passes a small environment allowlist and does not install dependencies, but it runs under the backend process's operating-system account; it is not a container or OS sandbox. The user should review generated commands before starting checks. The acceptance reviewer returns `unclear` if the LLM is unavailable or omits a criterion; no automated pass is inferred in those cases. Automated code repair is not part of this milestone; a person can change the preserved workspace and request up to two retests.
+Verification is an explicit user action. Supply project dependencies in the workspace before verifying checks that need them. A missing runner produces a blocked check. Retests reuse the saved workspace and report results for the new run of checks.

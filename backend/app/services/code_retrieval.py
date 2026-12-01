@@ -3,8 +3,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from qdrant_client import QdrantClient, models
@@ -19,6 +20,18 @@ TOP_K = 8
 MAX_SELECTED_FILES = 6
 MAX_CONTEXT_CHARS = 40_000
 MAX_EDITABLE_FILE_CHARS = 12_000
+PATH_TERMS = re.compile(r"[A-Za-z0-9]+")
+WORD_BREAK = re.compile(r"([a-z0-9])([A-Z])")
+COMMON_PATH_TERMS = {"and", "the", "for", "with", "src", "app", "code", "file"}
+
+
+def _terms(text: str) -> set[str]:
+    words = PATH_TERMS.findall(WORD_BREAK.sub(r"\1 \2", text).lower())
+    return {
+        word.removesuffix("s") if len(word) > 4 else word
+        for word in words
+        if len(word) > 2 and word not in COMMON_PATH_TERMS
+    }
 
 
 def chunk_workspace_files(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -66,10 +79,14 @@ class CodeRetriever:
         root: str | Path | None = None,
         model_name: str | None = None,
         client_factory: Any = QdrantClient,
+        mode: str | None = None,
     ) -> None:
         self.root = Path(root or settings.coding_vector_root).expanduser().resolve()
         self.model_name = model_name or settings.coding_embedding_model or MODEL_NAME
         self.client_factory = client_factory
+        self.mode = mode or os.getenv("CODING_RETRIEVAL_MODE", "vector")
+        if self.mode not in {"path", "vector"}:
+            raise ValueError("CODING_RETRIEVAL_MODE must be 'path' or 'vector'.")
 
     @staticmethod
     def _query_text(task: dict[str, Any], architecture: dict[str, Any]) -> str:
@@ -88,6 +105,69 @@ class CodeRetriever:
             ]
         )
 
+    @classmethod
+    def rank_inventory(
+        cls, inventory: list[dict[str, Any]], task: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Rank path metadata before spending the workspace content budget."""
+        query = cls._query_text(task, {})
+        query_terms = _terms(query)
+        lowered_query = query.lower()
+
+        def key(item: dict[str, Any]) -> tuple[bool, int, int, int, str]:
+            path = PurePosixPath(item["path"])
+            mentioned = path.as_posix().lower() in lowered_query or path.name.lower() in lowered_query
+            return (
+                not mentioned,
+                -len(query_terms & _terms(path.stem)),
+                -len(query_terms & _terms(path.parent.as_posix())),
+                item["size"],
+                item["path"],
+            )
+
+        return sorted(inventory, key=key)
+
+    @staticmethod
+    def _pack_context(
+        candidates: list[dict[str, Any]], files: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        files_by_path = {file["path"]: file["content"] for file in files}
+        selected: list[dict[str, Any]] = []
+        selected_paths: set[str] = set()
+        remaining = MAX_CONTEXT_CHARS
+        for item in candidates:
+            path = str(item.get("path", ""))
+            if path not in files_by_path or path in selected_paths:
+                continue
+            snippet = str(item.get("text", ""))
+            content = files_by_path[path]
+            can_edit = len(content) <= MAX_EDITABLE_FILE_CHARS and len(content) <= remaining
+            if not can_edit and len(snippet) > remaining:
+                continue
+            selected_paths.add(path)
+            remaining -= len(content) if can_edit else len(snippet)
+            selected.append(
+                {
+                    "path": path,
+                    "score": item["score"],
+                    "start_line": int(item.get("start_line", 1)),
+                    "end_line": int(item.get("end_line", 1)),
+                    "retrieved_snippet": "" if can_edit else snippet,
+                    "complete_file_content": content if can_edit else None,
+                    "editable": can_edit,
+                }
+            )
+            if len(selected) >= MAX_SELECTED_FILES or remaining <= 0:
+                break
+        return selected
+
+    @staticmethod
+    def _sources(context_files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {key: item[key] for key in ("path", "score", "start_line", "end_line")}
+            for item in context_files
+        ]
+
     def retrieve(
         self,
         *,
@@ -96,6 +176,27 @@ class CodeRetriever:
         architecture: dict[str, Any],
         files: list[dict[str, Any]],
     ) -> dict[str, Any]:
+        if self.mode == "path":
+            ranked = self.rank_inventory(
+                [{**file, "size": len(file["content"].encode("utf-8"))} for file in files], task,
+            )
+            paths = []
+            for file in ranked:
+                snippet = file["content"][:CHUNK_CHARS]
+                if snippet.strip():
+                    paths.append({
+                        "path": file["path"],
+                        "score": None,
+                        "text": snippet,
+                        "end_line": snippet.count("\n") + int(not snippet.endswith("\n")),
+                    })
+            selected = self._pack_context(paths, files)
+            return {
+                "context_files": selected,
+                "sources": self._sources(selected),
+                "indexed_chunks": 0,
+                "retrieval": "deterministic-path",
+            }
         chunks = chunk_workspace_files(files)
         if not chunks:
             return {"context_files": [], "sources": [], "indexed_chunks": 0, "retrieval": "qdrant-fastembed"}
@@ -131,36 +232,10 @@ class CodeRetriever:
                 limit=TOP_K,
                 with_payload=True,
             )
-            files_by_path = {file["path"]: file["content"] for file in files}
-            selected: list[dict[str, Any]] = []
-            selected_paths: set[str] = set()
-            used_chars = 0
-            for point in result.points:
-                payload = point.payload or {}
-                path = str(payload.get("path", ""))
-                if not path or path in selected_paths:
-                    continue
-                selected_paths.add(path)
-                snippet = str(payload.get("text", ""))
-                full_content = files_by_path.get(path, "")
-                can_edit = len(full_content) <= MAX_EDITABLE_FILE_CHARS and used_chars + len(full_content) <= MAX_CONTEXT_CHARS
-                if can_edit:
-                    used_chars += len(full_content)
-                else:
-                    used_chars += len(snippet)
-                selected.append(
-                    {
-                        "path": path,
-                        "score": round(float(point.score), 5),
-                        "start_line": int(payload.get("start_line", 1)),
-                        "end_line": int(payload.get("end_line", 1)),
-                        "retrieved_snippet": snippet,
-                        "complete_file_content": full_content if can_edit else None,
-                        "editable": can_edit,
-                    }
-                )
-                if len(selected) >= MAX_SELECTED_FILES or used_chars >= MAX_CONTEXT_CHARS:
-                    break
+            selected = self._pack_context(
+                [{**(point.payload or {}), "score": round(float(point.score), 5)} for point in result.points],
+                files,
+            )
             logger.info(
                 "code_rag_retrieval_completed",
                 extra={
@@ -173,10 +248,7 @@ class CodeRetriever:
             )
             return {
                 "context_files": selected,
-                "sources": [
-                    {"path": item["path"], "score": item["score"], "start_line": item["start_line"], "end_line": item["end_line"]}
-                    for item in selected
-                ],
+                "sources": self._sources(selected),
                 "indexed_chunks": len(chunks),
                 "retrieval": "qdrant-fastembed",
                 "embedding_model": self.model_name,
@@ -204,14 +276,12 @@ class CodeRetriever:
         selected = {item["path"]: item for item in result["context_files"]}
         required: set[str] = set()
 
-        for path in paths:
+        for path in sorted(paths):
             file = files_by_path.get(path)
             if file is None:
-                raise ValueError(f"Cannot add {path!r} to coding context because it is not in the workspace.")
+                raise ValueError(f"Cannot add {path!r} as complete text within the safe coding context budget.")
             existing = selected.get(path)
-            if existing is not None:
-                if not existing.get("editable") or existing.get("complete_file_content") is None:
-                    raise ValueError(f"Existing target {path!r} is too large for a safe in-context edit.")
+            if existing is not None and existing.get("editable") and existing.get("complete_file_content") is not None:
                 required.add(path)
                 continue
 
@@ -223,7 +293,7 @@ class CodeRetriever:
                 "score": 1.0,
                 "start_line": 1,
                 "end_line": content.count("\n") + (0 if content.endswith("\n") else 1),
-                "retrieved_snippet": content,
+                "retrieved_snippet": "",
                 "complete_file_content": content,
                 "editable": True,
                 "context_reason": "Existing target added after the first response identified it.",
@@ -245,15 +315,5 @@ class CodeRetriever:
                 raise ValueError("Required existing targets exceed the safe coding context size limit.")
             context_files.pop(removable)
 
-        updated = {**result, "context_files": context_files}
-        updated["sources"] = [
-            {
-                "path": item["path"],
-                "score": item["score"],
-                "start_line": item["start_line"],
-                "end_line": item["end_line"],
-            }
-            for item in context_files
-        ]
-        return updated
+        return {**result, "context_files": context_files, "sources": CodeRetriever._sources(context_files)}
 

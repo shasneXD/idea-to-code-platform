@@ -1,7 +1,6 @@
 """Start a disposable local storefront for an existing generated WordPress theme."""
 
 import argparse
-import hashlib
 import os
 import re
 import shutil
@@ -43,14 +42,12 @@ def launch(run_id: str) -> int:
     if len(themes) != 1:
         raise ValueError(f"Expected one saved WordPress theme for this run, found {len(themes)}.")
     tools = wordpress.tool_directory(root)
-    # The verifier's pinned CLI caches custom release URLs by the first eight SHA-1 digits.
-    cache_key = hashlib.sha1(wordpress.WORDPRESS_RELEASE.encode(), usedforsecurity=False).hexdigest()[:8]
-    core = tools / ".wordpress-playground" / f"custom-{cache_key}.zip"
-    if not wordpress.playground_cli(root).is_file() or not core.is_file():
-        raise ValueError("Install the WordPress verification tool and run the theme smoke test first.")
+    if not wordpress.playground_cli(root).is_file():
+        raise ValueError(f"Install the preview tool with npm install --ignore-scripts --prefix {tools} {wordpress.PLAYGROUND_PACKAGE}.")
     node = shutil.which("node")
     if not node:
         raise ValueError("Start this command in the terminal with Node 24 available.")
+    core = wordpress.wordpress_core_package(tools)
     shop = wordpress.woocommerce_package(tools) if wordpress.needs_woocommerce(themes) else None
     with tempfile.TemporaryDirectory(prefix="i2c-preview-") as tmp:
         theme_zip, = wordpress.bundle_themes(themes, Path(tmp))

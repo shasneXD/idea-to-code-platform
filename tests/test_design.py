@@ -4,13 +4,13 @@ from functools import partial
 import httpx
 import openai
 import pytest
-
 from app.config import settings
 from app.services.design_generator import (
     LocalDesignGenerator,
     ModelDesignSpec,
     OpenAIDesignGenerator,
 )
+from app.services.requirements_generator import LocalRequirementsGenerator
 
 
 def test_local_design_maps_explicit_store_features_to_pages_and_flows() -> None:
@@ -40,6 +40,49 @@ def test_local_design_does_not_assume_an_online_store_for_an_informational_websi
     assert not design.user_flows
     assert design.responsive_behavior.mobile
     assert {state.state for state in design.states_and_errors} >= {"loading", "empty", "error"}
+
+
+@pytest.mark.parametrize("purchase_flow", [
+    "Browse bouquets and contact the shop for orders. No online payments.",
+    "Browse bouquets and request orders by contact form; no online payments",
+    "Browse bouquets and email the shop to place an order. No cart or checkout.",
+])
+def test_local_contact_orders_stay_contact_based_through_requirements_and_design(purchase_flow: str) -> None:
+    idea = "Create a website for my flower shop"
+    requirements = LocalRequirementsGenerator().generate(
+        idea=idea, constraints=[],
+        answers={"audience_and_area": "Local customers in Bengaluru", "purchase_flow": purchase_flow,
+                 "fulfillment_and_brand": "Pickup and delivery, botanical green brand"},
+    )
+
+    design = LocalDesignGenerator().generate(idea=idea, requirements=requirements.model_dump())
+
+    assert purchase_flow in requirements.functional_requirements
+    assert "Customers can submit an order for selected products." not in requirements.functional_requirements
+    assert [page.id for page in design.pages] == ["home", "catalog", "contact"]
+    assert design.navigation == ["Home", "Shop", "Contact"]
+    assert any("Contact the shop" in step for flow in design.user_flows for step in flow.steps)
+    assert "payment method" not in " ".join(design.open_questions).lower()
+    assert "cart" not in design.model_dump_json().lower()
+    if "contact form" in purchase_flow:
+        assert "Contact form" in design.pages[-1].sections[0].components
+
+
+def test_local_online_orders_with_pay_on_delivery_still_get_checkout() -> None:
+    idea = "Create a website for my flower shop"
+    requirements = LocalRequirementsGenerator().generate(
+        idea=idea, constraints=[], answers={
+            "audience_and_area": "Local customers in Bengaluru",
+            "purchase_flow": "Browse bouquets, place orders online and pay on delivery. No online payments.",
+            "fulfillment_and_brand": "Delivery, botanical green brand",
+        },
+    )
+
+    design = LocalDesignGenerator().generate(idea=idea, requirements=requirements.model_dump())
+
+    assert "Customers can submit an order for selected products." in requirements.functional_requirements
+    assert "cart-checkout" in {page.id for page in design.pages}
+    assert "payment method" not in " ".join(design.open_questions).lower()
 
 
 def _wire_design():

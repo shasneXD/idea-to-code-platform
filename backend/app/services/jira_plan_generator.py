@@ -7,13 +7,32 @@ from typing import Protocol
 from openai import OpenAI
 
 from app.config import settings
-from app.workflow.jira_plan import EngineeringTask, JiraPlan, UserStory
+from app.workflow.jira_plan import CriterionEvidence, EngineeringTask, JiraPlan, UserStory
 
 logger = logging.getLogger(__name__)
 
 
 class JiraPlanGenerator(Protocol):
     def generate(self, *, idea: str, requirements: dict, design: dict, feedback: str = "") -> JiraPlan: ...
+
+
+LOCAL_REVISION_HELP = "Use ‘Epic title: …’ or ‘Planning note: …’ in local mode. Story and task revisions require OpenAI."
+
+
+def revise_local_plan(plan: JiraPlan, feedback: str) -> JiraPlan:
+    label, separator, value = feedback.partition(":")
+    value = value.strip()
+    if separator and label.strip().casefold() == "epic title" and 8 <= len(value) <= 180:
+        if value == plan.epic_summary:
+            raise ValueError("Enter a new epic title.")
+        return plan.model_copy(update={"epic_summary": value})
+    if separator and label.strip().casefold() == "planning note" and value:
+        if value in plan.planning_notes:
+            raise ValueError("Enter a new planning note.")
+        if len(plan.planning_notes) >= 12:
+            raise ValueError("This plan already has 12 notes. Change the epic title or review the current plan.")
+        return plan.model_copy(update={"planning_notes": [*plan.planning_notes, value]})
+    raise ValueError(LOCAL_REVISION_HELP + " Epic titles must contain 8–180 characters.")
 
 
 class LocalJiraPlanGenerator:
@@ -39,11 +58,15 @@ class LocalJiraPlanGenerator:
                             summary=f"Implement {page_names[0]} layout and components",
                             description="Build responsive page sections and shared components specified in the approved design.",
                             acceptance_criteria=["Page matches the approved page specification.", "Layout works at mobile and desktop breakpoints."],
+                            acceptance_evidence=[CriterionEvidence(target=page_names[0], evidence_type="source"),
+                                                 CriterionEvidence(target=page_names[0], evidence_type="manual")],
                         ),
                         EngineeringTask(
                             summary=f"Add tests for {page_names[0]} experience",
                             description="Cover primary page behavior, accessibility semantics, and relevant states.",
                             acceptance_criteria=["Automated tests cover the page's primary behavior.", "Tests pass in the project test suite."],
+                            acceptance_evidence=[CriterionEvidence(target=f"{page_names[0]} test cases", evidence_type="source"),
+                                                 CriterionEvidence(target="Project test suite", evidence_type="test_suite")],
                         ),
                     ],
                 )
@@ -60,11 +83,15 @@ class LocalJiraPlanGenerator:
                                 summary=f"Implement {name} page behavior",
                                 description=f"Implement the page sections and components for {name} using the approved design specification.",
                                 acceptance_criteria=["Page and interactions match the approved specification.", "Relevant loading, empty, and error states are represented."],
+                                acceptance_evidence=[CriterionEvidence(target=name, evidence_type="manual"),
+                                                     CriterionEvidence(target=name, evidence_type="source")],
                             ),
                             EngineeringTask(
                                 summary=f"Test {name} page behavior",
                                 description=f"Add automated coverage for the main {name} page interactions and states.",
                                 acceptance_criteria=["Tests cover the page's primary user flow.", "Tests pass in the project test suite."],
+                                acceptance_evidence=[CriterionEvidence(target=f"{name} test cases", evidence_type="source"),
+                                                     CriterionEvidence(target="Project test suite", evidence_type="test_suite")],
                             ),
                         ],
                     )
@@ -79,6 +106,8 @@ class LocalJiraPlanGenerator:
                         summary="Implement approved product scope",
                         description="Build the approved pages and interactions from the design specification.",
                         acceptance_criteria=["Approved scope is implemented.", "Relevant automated tests pass."],
+                        acceptance_evidence=[CriterionEvidence(target="Approved product behavior", evidence_type="manual"),
+                                             CriterionEvidence(target="Project test suite", evidence_type="test_suite")],
                     )],
                 )
             )
@@ -94,15 +123,18 @@ class LocalJiraPlanGenerator:
                         summary=f"Implement requirement {index}",
                         description=requirement,
                         acceptance_criteria=[requirement, "Add or update automated tests for this behavior."],
+                        acceptance_evidence=[CriterionEvidence(target=requirement[:240], evidence_type="manual"),
+                                             CriterionEvidence(target=f"Tests for product requirement {index}", evidence_type="source")],
                     )],
                 )
             )
-        return JiraPlan(
+        plan = JiraPlan(
             epic_summary=title[:180],
             epic_description=f"Product objective: {title}\n\nOriginal idea: {idea}\n\nApproved requirements and design are attached to this workflow run.",
             stories=stories,
             planning_notes=["This is a deterministic draft; review story scope and estimates before creating Jira issues."],
         )
+        return revise_local_plan(plan, feedback) if feedback else plan
 
 
 class OpenAIJiraPlanGenerator:
@@ -121,7 +153,15 @@ class OpenAIJiraPlanGenerator:
                         "set of independently reviewable user stories, and concrete engineering subtasks for "
                         "each story. Use only approved requirements and design; do not invent payment, auth, "
                         "business policies, or integrations. Acceptance criteria must be testable. Tasks should "
-                        "describe implementation work, not repeat the story. Respect reviewer feedback."
+                        "describe implementation work, not repeat the story. Respect reviewer feedback. "
+                        "Give each task one acceptance_evidence entry per acceptance_criteria item, in the same order. "
+                        "Leave criterion_id null. The workflow assigns it when it saves the draft. "
+                        "Name the exact page, component, behavior, provider, or check target. Use source only for static claims "
+                        "that code can directly establish, including the existence of test cases. Use test_suite only for "
+                        "the project suite passing, and use the WooCommerce evidence types only for Store API cart totals "
+                        "or order-driven variation stock. Use local_preview only for reachability of the local WordPress "
+                        "homepage. Use manual for browser interaction, third-party results, email receipt, payments, and "
+                        "all runtime claims without a dedicated automated check."
                     ),
                 },
                 {
@@ -134,6 +174,8 @@ class OpenAIJiraPlanGenerator:
         plan = response.output_parsed
         if plan is None:
             raise ValueError("The model returned no structured Jira plan")
+        if any(not task.acceptance_evidence for story in plan.stories for task in story.tasks):
+            raise ValueError("The model must specify an evidence requirement for each engineering criterion.")
         logger.info(
             "jira_plan_generation_succeeded",
             extra={"model": settings.openai_model, "latency_ms": round((perf_counter() - started) * 1000)},

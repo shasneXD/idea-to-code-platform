@@ -43,6 +43,7 @@ class ApprovalRecord(TypedDict):
     decided_at: NotRequired[str]
     actor: NotRequired[str]
     artifact_hash: NotRequired[str]
+    approval_id: NotRequired[str]
 
 
 class WorkflowState(TypedDict, total=False):
@@ -74,11 +75,13 @@ class WorkflowState(TypedDict, total=False):
     jira_plan_revision_count: int
     jira_plan_decision: Literal["approved", "changes_requested", "rejected"]
     jira_issue_map: dict[str, Any]
+    jira_partial_issue_map: dict[str, Any]
     architecture: dict[str, Any]
     architecture_approved: bool
     architecture_feedback: str
     architecture_revision_count: int
     jira_project_key: str
+    jira_site_digest: str
     jira_epic: dict[str, Any]
     stories: list[dict[str, Any]]
     engineering_tasks: list[dict[str, Any]]
