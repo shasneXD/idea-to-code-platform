@@ -4,7 +4,7 @@ A resumable software-engineering workflow for requirements, design, Jira plannin
 
 ## Run it yourself
 
-Start Docker Desktop or Docker Engine with Compose. From a fresh checkout, run the following from the repository root. The example environment supports the demo without Jira or OpenAI credentials.
+Start Docker Desktop or Docker Engine with Compose. From a fresh checkout, run the following from the repository root. The example environment supports the demo without Jira or OpenAI credentials. The API connects to the demo database through a shared Unix socket, and PostgreSQL has TCP disabled.
 
 ```bash
 OPENAI_API_KEY= JIRA_API_TOKEN= docker compose --env-file .env.example up --build -d --wait
@@ -116,9 +116,9 @@ Generated files are placed in `CODING_WORKSPACE_ROOT/<run-id>` (default `.idea-t
 
 ### Live Jira and OpenAI
 
-Set `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, and `JIRA_PROJECT_KEY` in your local `.env`. Replace the example site and `SCRUM` project with a project where your account can browse and create issues. Confirm the epic, story, and subtask issue type names. **Approve and create Jira issues** writes an epic, stories, and subtasks to that project. Create a dedicated token with only the access your project requires and keep it in your local `.env`. [Atlassian API token settings](https://id.atlassian.com/manage-profile/security/api-tokens)
+Set `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, and `JIRA_PROJECT_KEY` in your local `.env`. Use a project where your account can browse and create issues, and confirm the epic, story, and subtask issue type names. **Approve and create Jira issues** writes an epic, stories, and subtasks to that project. Create a dedicated token with only the access your project requires and keep it in your local `.env`. [Atlassian API token settings](https://id.atlassian.com/manage-profile/security/api-tokens)
 
-Set `OPENAI_API_KEY` to enable model-backed drafting and code generation. To load the updated settings in Docker, run `docker compose --env-file .env up -d --wait api` and refresh the saved run. GitHub repository creation and hosted deployment are planned.
+Set `OPENAI_API_KEY` to enable model-backed drafting and code generation. To load the updated settings in Docker, run `docker compose --env-file .env up -d --wait api` and refresh the saved run. For a plan drafted before Jira was configured, request a revision such as `Planning note: Review the configured Jira destination` and review the resulting plan before approving. If the plan has used both revisions, start a new run with the destination already configured. GitHub repository creation and hosted deployment are planned.
 
 ### Compare the coding model configurations
 

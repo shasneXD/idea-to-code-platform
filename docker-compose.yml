@@ -1,14 +1,18 @@
 services:
   db:
     image: postgres:16-alpine
+    network_mode: none
+    command: ["postgres", "-c", "listen_addresses=", "-c", "unix_socket_directories=/run/postgresql"]
     environment:
       POSTGRES_DB: idea_to_code
       POSTGRES_USER: idea
-      POSTGRES_PASSWORD: idea
+      # The image requires an authentication setting to initialize without a password.
+      POSTGRES_HOST_AUTH_METHOD: trust
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - postgres_socket:/run/postgresql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U idea -d idea_to_code"]
+      test: ["CMD-SHELL", "test \"$$(cat /proc/1/comm)\" = postgres && pg_isready -h /run/postgresql -U idea -d idea_to_code"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -23,7 +27,7 @@ services:
       IDEA_TO_CODE_VERIFICATION_BROKER: http://verifier:8001
       CHECKPOINT_BACKEND: postgres
       WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:5173}
-      DATABASE_URL: postgresql://idea:idea@db:5432/idea_to_code
+      DATABASE_URL: postgresql://idea@/idea_to_code?host=/run/postgresql
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}
       OPENAI_REQUEST_TIMEOUT_SECONDS: ${OPENAI_REQUEST_TIMEOUT_SECONDS:-90}
@@ -32,10 +36,10 @@ services:
       CODING_VECTOR_ROOT: ${CODING_VECTOR_ROOT:-/app/.idea-to-code/vectors}
       CODING_EMBEDDING_MODEL: ${CODING_EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
       CODING_RETRIEVAL_MODE: ${CODING_RETRIEVAL_MODE:-vector}
-      JIRA_BASE_URL: ${JIRA_BASE_URL:-https://snehaworkmail1998.atlassian.net}
+      JIRA_BASE_URL: ${JIRA_BASE_URL:-}
       JIRA_EMAIL: ${JIRA_EMAIL:-}
       JIRA_API_TOKEN: ${JIRA_API_TOKEN:-}
-      JIRA_PROJECT_KEY: ${JIRA_PROJECT_KEY:-SCRUM}
+      JIRA_PROJECT_KEY: ${JIRA_PROJECT_KEY:-}
       JIRA_ISSUE_TYPE_EPIC: ${JIRA_ISSUE_TYPE_EPIC:-Epic}
       JIRA_ISSUE_TYPE_STORY: ${JIRA_ISSUE_TYPE_STORY:-Story}
       JIRA_ISSUE_TYPE_TASK: ${JIRA_ISSUE_TYPE_TASK:-Subtask}
@@ -48,6 +52,7 @@ services:
       retries: 10
     volumes:
       - coding_state:/app/.idea-to-code
+      - postgres_socket:/run/postgresql:ro
       - verification_token:/run/idea-to-code-verification:ro
     networks:
       - default
@@ -98,6 +103,7 @@ services:
 
 volumes:
   postgres_data:
+  postgres_socket:
   web_node_modules:
   coding_state:
   verification_token:

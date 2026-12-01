@@ -40,10 +40,11 @@ def _plan() -> JiraPlan:
     )
 
 
-def test_empty_jira_url_and_project_use_connected_sample_defaults() -> None:
-    config = Settings(_env_file=None, jira_base_url="", jira_project_key="")
-    assert config.jira_base_url == "https://snehaworkmail1998.atlassian.net"
-    assert config.jira_project_key == "SCRUM"
+def test_empty_jira_url_and_project_keep_jira_disconnected() -> None:
+    config = Settings(_env_file=None, jira_base_url="", jira_project_key=" ")
+    assert config.jira_base_url is None
+    assert config.jira_project_key is None
+    assert not config.jira_configured
     assert config.jira_issue_type_task == "Subtask"
 
 

@@ -14,28 +14,23 @@ class Settings(BaseSettings):
     coding_vector_root: str = ".idea-to-code/vectors"
     coding_embedding_model: str = "BAAI/bge-small-en-v1.5"
     web_origin: str = "http://localhost:5173"
-    database_url: str = "postgresql://idea:idea@localhost:5432/idea_to_code"
+    database_url: str = "postgresql://idea@localhost:5432/idea_to_code"
     openai_api_key: str | None = None
     openai_model: str = "gpt-4.1-mini"
     openai_request_timeout_seconds: int = Field(default=90, ge=5, le=300)
     openai_max_output_tokens: int = Field(default=16_384, ge=256, le=32_768)
-    jira_base_url: str | None = "https://snehaworkmail1998.atlassian.net"
+    jira_base_url: str | None = None
     jira_email: str | None = None
     jira_api_token: str | None = None
-    jira_project_key: str | None = "SCRUM"
+    jira_project_key: str | None = None
     jira_issue_type_epic: str = "Epic"
     jira_issue_type_story: str = "Story"
     jira_issue_type_task: str = "Subtask"
 
-    @field_validator("jira_base_url", mode="before")
+    @field_validator("jira_base_url", "jira_project_key", mode="before")
     @classmethod
-    def default_empty_jira_url(cls, value: str | None) -> str | None:
-        return value.strip() if isinstance(value, str) and value.strip() else "https://snehaworkmail1998.atlassian.net"
-
-    @field_validator("jira_project_key", mode="before")
-    @classmethod
-    def default_empty_jira_project(cls, value: str | None) -> str | None:
-        return value.strip() if isinstance(value, str) and value.strip() else "SCRUM"
+    def normalize_jira_destination(cls, value: str | None) -> str | None:
+        return (value.strip() or None) if isinstance(value, str) else value
 
     @property
     def jira_configured(self) -> bool:

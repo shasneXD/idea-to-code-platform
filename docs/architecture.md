@@ -7,7 +7,7 @@
 | Frontend | Idea intake, clarification, approvals, progress, artifacts, run history | React + TypeScript + Vite with REST and polling |
 | API | Run intake, validation, attribution, approval and recovery | FastAPI + Pydantic with loopback defaults and an authenticated bearer mode |
 | Orchestration | Stateful transitions, routing, checkpoints, interrupt/resume, bounded retries | LangGraph |
-| Persistence | Workflow checkpoints, audit events, Jira operation claims | SQLite for native runs and PostgreSQL for Compose |
+| Persistence | Workflow checkpoints, audit events, Jira operation claims | SQLite for native runs and socket-only PostgreSQL for Compose |
 | Agent nodes | Focused structured reasoning tasks | LLM-backed requirements/design/planning/architecture/review nodes |
 | Integration services | Jira Cloud issue hierarchy | Deterministic REST adapter and durable item ledger |
 | Coding workspace | Read existing repo, edit task-scoped files, run checks | Ephemeral isolated Docker worker with resource/time limits |
@@ -102,7 +102,7 @@ Conditional edges route based on missing answers and approval decisions. Require
 1. **Architecture + repository skeleton** — docs, typed state, FastAPI and React shells, integration interfaces, Docker Compose, smoke checks. (Complete)
 2. **Idea → requirements** — OpenAI structured-output adapter, no-key fallback, clarification loop, validated requirements, approval interrupt, resumable run APIs. (Complete)
 3. **Requirements → design** — structured design, page previews, states/responsive specs, separate approval interrupt, and bounded revisions. (Complete)
-4. **Design → Jira** — structured plan, review gate, Jira Cloud REST adapter, shared `SCRUM` project, issue dedupe, epic/story/subtask hierarchy, mocked integration tests. (Complete)
+4. **Design → Jira** — structured plan, review gate, Jira Cloud REST adapter, configurable project, issue dedupe, epic/story/subtask hierarchy, mocked integration tests. (Complete)
 5. **Jira task → generated code** — architecture plan, workspace journal, repository-aware task loop. (Complete)
 6. **Testing + acceptance review** — configured checks, source-based Jira criteria review, secret-pattern scan, checkpointed results, bounded human-triggered reruns. (Complete)
 7. **GitHub** — repository/branch/commit/PR/check integration and approval gates.

@@ -46,6 +46,13 @@ def _reach_jira_review(client):
     return url, result
 
 
+def _configure_test_jira(monkeypatch):
+    monkeypatch.setattr(settings, "jira_base_url", "https://jira.example.test")
+    monkeypatch.setattr(settings, "jira_project_key", "TEST")
+    monkeypatch.setattr(settings, "jira_email", "fake@example.test")
+    monkeypatch.setattr(settings, "jira_api_token", "fixture")
+
+
 def test_run_clarification_approval_and_checkpoint_resume() -> None:
     client = TestClient(app)
     created = client.post("/api/runs", json={"idea": "Create a website for my flower shop"})
@@ -148,8 +155,7 @@ def test_reviews_reject_prior_versions_after_revision_and_sqlite_reopen(monkeypa
     monkeypatch.setattr(settings, "checkpoint_backend", "sqlite")
     monkeypatch.setattr(settings, "checkpoint_sqlite_path", str(tmp_path / "runs.sqlite"))
     monkeypatch.setattr(settings, "openai_api_key", None)
-    monkeypatch.setattr(settings, "jira_email", "fake@example.test")
-    monkeypatch.setattr(settings, "jira_api_token", "fixture")
+    _configure_test_jira(monkeypatch)
     monkeypatch.setattr(
         "app.services.jira_client.JiraRestClient.create_plan",
         lambda self, *, run_id, plan: {
@@ -300,19 +306,32 @@ def test_concurrent_jira_request_cannot_consume_the_same_approval(monkeypatch, t
         assert result["pending_action"]["approval_id"] != first["pending_action"]["approval_id"]
 
 
-def test_jira_destination_cannot_change_under_a_pending_review(monkeypatch):
+@pytest.mark.parametrize("initially_configured", [True, False])
+def test_jira_destination_cannot_change_under_a_pending_review(monkeypatch, initially_configured):
     monkeypatch.setattr(settings, "checkpoint_backend", "memory")
     monkeypatch.setattr(settings, "openai_api_key", None)
-    monkeypatch.setattr(settings, "jira_email", "fake@example.test")
-    monkeypatch.setattr(settings, "jira_api_token", "fixture")
+    _configure_test_jira(monkeypatch)
+    if not initially_configured:
+        monkeypatch.setattr(settings, "jira_base_url", None)
+        monkeypatch.setattr(settings, "jira_project_key", None)
     with TestClient(app) as client:
         url, first = _reach_jira_review(client)
+        assert first["integrations"]["jira_configured"] is initially_configured
+        _configure_test_jira(monkeypatch)
         monkeypatch.setattr(settings, "jira_project_key", "OTHER")
         stale_destination = client.post(url + "/jira/approval", json=_approval_decision(first, "approved"))
         assert stale_destination.status_code == 409
         current = client.get(url).json()
         assert current["integrations"]["jira_destination_changed"]
         assert current["pending_action"]["approval_id"] == first["pending_action"]["approval_id"]
+        revised = client.post(url + "/jira/approval", json=_approval_decision(
+            current, "changes_requested", "Planning note: Review the configured Jira destination."
+        ))
+        assert revised.status_code == 200
+        resolved = revised.json()
+        assert resolved["jira_project_key"] == "OTHER"
+        assert not resolved["integrations"]["jira_destination_changed"]
+        assert resolved["pending_action"]["approval_id"] != first["pending_action"]["approval_id"]
 
 
 def test_failed_jira_plan_revision_offers_draft_recovery(monkeypatch, tmp_path):
@@ -342,8 +361,7 @@ def test_architecture_retry_preserves_confirmed_jira_hierarchy(monkeypatch, tmp_
     monkeypatch.setattr(settings, "checkpoint_backend", "sqlite")
     monkeypatch.setattr(settings, "checkpoint_sqlite_path", str(tmp_path / "db" / "runs.sqlite"))
     monkeypatch.setattr(settings, "openai_api_key", None)
-    monkeypatch.setattr(settings, "jira_email", "fake@example.test")
-    monkeypatch.setattr(settings, "jira_api_token", "fixture")
+    _configure_test_jira(monkeypatch)
     writes = []
 
     def create_plan(self, *, run_id, plan):
