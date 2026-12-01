@@ -22,9 +22,9 @@ All 15 requests to `gpt-4.1-mini` returned a code proposal. Each task ran once p
 | Vector, one call | 5/5 | 5/5 | 0 | 5 | 4,881 / 1,282 | 6.80 s |
 | Vector with optional repair | 5/5 | 5/5 | 0 | 5 | 4,881 / 1,210 | 5.07 s |
 
-Path selection missed the shared status catalog for the refund task, so the patch changed the refund window and left a required status out. The retry-limit case stopped before a patch was applied, with its target absent from the initial editable context. Both vector variants selected the relevant files and passed those checks. The live run never triggered repair, so it provides no measurement of an extra call’s impact. API response times vary across trials, and the two vector variants made separate initial requests.
+Path selection missed the shared status catalog for the refund task, so the patch changed the refund window and left a required status out. The retry-limit case stopped before a patch was applied, with its target absent from the initial editable context. Both vector variants selected the relevant files and passed those checks. The live run never triggered repair and predates the explicit context-request response contract. It provides no measurement of an extra call’s impact. API response times vary across trials, and the two vector variants made separate initial requests.
 
-In the credential-free retrieval run, median time was 3.2 ms for path selection and 251 ms for vector selection with cached embeddings. One task creates a new file, so existing-file coverage excludes that target. In the scripted smoke run, the initial vector selection deliberately withheld two existing targets. The repair path applied both patches on the second call and passed their source checks. This demonstrates recovery through the workflow under controlled inputs.
+In the credential-free retrieval run, median time was 3.2 ms for path selection and 251 ms for vector selection with cached embeddings. One task creates a new file, so existing-file coverage excludes that target. In the scripted smoke run, the initial vector selection deliberately withholds two existing targets. The scripted model explicitly requests the missing file for each task. The follow-up supplies it, applies the patch, and passes the source checks.
 
 ## Reproduce
 

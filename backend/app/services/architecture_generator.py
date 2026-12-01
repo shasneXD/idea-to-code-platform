@@ -16,7 +16,9 @@ class ArchitectureGenerator:
     """Drafts a reviewable technical plan; uses deterministic defaults without an API key."""
 
     def __init__(self, client: OpenAI | None = None) -> None:
-        self.client = client or (OpenAI(api_key=settings.openai_api_key) if settings.openai_api_key else None)
+        self.client = client or (OpenAI(
+            api_key=settings.openai_api_key, timeout=settings.openai_request_timeout_seconds, max_retries=0,
+        ) if settings.openai_api_key else None)
 
     def generate(
         self,
@@ -83,6 +85,7 @@ class ArchitectureGenerator:
         try:
             response = self.client.responses.parse(
                 model=settings.openai_model,
+                max_output_tokens=settings.openai_max_output_tokens,
                 input=[
                     {
                         "role": "system",
@@ -119,8 +122,8 @@ class ArchitectureGenerator:
                 },
             )
             return response.output_parsed
-        except Exception:
-            logger.exception("architecture_model_call_failed", extra={"model": settings.openai_model})
+        except Exception as exc:
+            logger.warning("architecture_model_call_failed", extra={"model": settings.openai_model, "failure_type": type(exc).__name__})
             raise
 
 

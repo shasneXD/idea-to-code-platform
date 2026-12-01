@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any, Literal
-from uuid import uuid4
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -27,11 +26,29 @@ from app.services.requirements_generator import (
     RequirementsGenerator,
     get_requirements_generator,
 )
-from app.services.verification import AcceptanceReviewer, VerificationRunner
-from app.workflow.approval import artifact_hash as _artifact_hash
-from app.workflow.approval import jira_site_digest, latest_jira_approval, pending_jira_approval
+from app.services.verification import (
+    AcceptanceReviewer,
+    VerificationRunner,
+    inspect_acceptance_sources,
+    snapshot_failure_report,
+    snapshot_security_report,
+)
+from app.services.verification_snapshot import (
+    VerificationSnapshotError,
+    capture_verification_snapshot,
+)
+from app.workflow.approval import (
+    APPROVAL_KINDS,
+    ARTIFACT_FIELDS,
+    ApprovalType,
+    approval_artifact,
+    jira_site_digest,
+    latest_approval,
+    new_approval,
+    pending_approval,
+)
 from app.workflow.jira_plan import JiraPlan
-from app.workflow.state import WorkflowState
+from app.workflow.state import ApprovalRecord, WorkflowState
 
 
 def _utc_now() -> str:
@@ -40,6 +57,33 @@ def _utc_now() -> str:
 
 def _event(stage: str, message: str, kind: str = "info") -> dict[str, str]:
     return {"timestamp": _utc_now(), "stage": stage, "message": message, "kind": kind}
+
+
+def _review_decision(
+    state: WorkflowState, approval_type: ApprovalType,
+) -> tuple[dict[str, Any], list[ApprovalRecord]]:
+    request = latest_approval(state, approval_type)
+    pending = pending_approval(state, approval_type)
+    if request is None or pending is None:
+        raise ValueError("The current artifact has no matching approval.")
+    decision = interrupt({
+        "kind": APPROVAL_KINDS[approval_type],
+        ARTIFACT_FIELDS[approval_type]: approval_artifact(state, approval_type),
+        "choices": ["approved", "changes_requested", "rejected"],
+        **pending,
+    })
+    if not isinstance(decision, dict) or any(decision.get(key) != value for key, value in pending.items()):
+        raise ValueError("The artifact changed before the decision was saved.")
+    if decision.get("decision") not in {"approved", "changes_requested", "rejected"}:
+        raise ValueError("Invalid approval decision.")
+    record: ApprovalRecord = {
+        **request,
+        **pending,
+        "decision": decision["decision"],
+        "decided_at": _utc_now(),
+        "actor": decision.get("actor", "user"),
+    }
+    return decision, [*state.get("approval_requests", []), record]
 
 
 def build_graph(
@@ -140,32 +184,13 @@ def build_graph(
             "status": "waiting_for_user",
             "approval_requests": [
                 *state.get("approval_requests", []),
-                {
-                    "approval_type": "requirements",
-                    "decision": "pending",
-                    "requested_at": _utc_now(),
-                    "artifact_hash": _artifact_hash(state.get("requirements", {})),
-                },
+                new_approval(state, "requirements", _utc_now()),
             ],
             "events": [_event("requirements", "Requirements are ready for human review.", "approval")],
         }
 
     def approve_requirements(state: WorkflowState) -> dict[str, Any]:
-        decision = interrupt(
-            {
-                "kind": "requirements_approval",
-                "requirements": state.get("requirements", {}),
-                "choices": ["approved", "changes_requested", "rejected"],
-            }
-        )
-        approvals = list(state.get("approval_requests", []))
-        if approvals:
-            approvals[-1] = {
-                **approvals[-1],
-                "decision": decision["decision"],
-                "decided_at": _utc_now(),
-                "actor": decision.get("actor", "user"),
-            }
+        decision, approvals = _review_decision(state, "requirements")
         result: dict[str, Any] = {
             "approval_requests": approvals,
             "approval_decision": decision["decision"],
@@ -247,32 +272,13 @@ def build_graph(
             "status": "waiting_for_user",
             "approval_requests": [
                 *state.get("approval_requests", []),
-                {
-                    "approval_type": "design",
-                    "decision": "pending",
-                    "requested_at": _utc_now(),
-                    "artifact_hash": _artifact_hash(state.get("design_spec", {})),
-                },
+                new_approval(state, "design", _utc_now()),
             ],
             "events": [_event("design", "Design specification is ready for human review.", "approval")],
         }
 
     def approve_design(state: WorkflowState) -> dict[str, Any]:
-        decision = interrupt(
-            {
-                "kind": "design_approval",
-                "design_spec": state.get("design_spec", {}),
-                "choices": ["approved", "changes_requested", "rejected"],
-            }
-        )
-        approvals = list(state.get("approval_requests", []))
-        if approvals:
-            approvals[-1] = {
-                **approvals[-1],
-                "decision": decision["decision"],
-                "decided_at": _utc_now(),
-                "actor": decision.get("actor", "user"),
-            }
+        decision, approvals = _review_decision(state, "design")
         result: dict[str, Any] = {
             "approval_requests": approvals,
             "design_approval_decision": decision["decision"],
@@ -328,43 +334,15 @@ def build_graph(
             "status": "waiting_for_user",
             "approval_requests": [
                 *state.get("approval_requests", []),
-                {
-                    "approval_type": "jira_plan",
-                    "decision": "pending",
-                    "approval_id": str(uuid4()),
-                    "requested_at": _utc_now(),
-                    "artifact_hash": _artifact_hash(state.get("jira_plan", {})),
-                },
+                new_approval(state, "jira_plan", _utc_now()),
             ],
             "events": [_event("planning", "Jira plan is ready for review before creating issues.", "approval")],
         }
 
     def approve_jira_plan(state: WorkflowState) -> dict[str, Any]:
-        pending = pending_jira_approval(state)
-        if pending is None:
-            raise ValueError("The current Jira plan has no matching approval.")
-        decision = interrupt(
-            {
-                "kind": "jira_plan_approval",
-                "jira_plan": state.get("jira_plan", {}),
-                "choices": ["approved", "changes_requested", "rejected"],
-                **pending,
-            }
-        )
-        if any(decision.get(key) != value for key, value in pending.items()):
-            raise ValueError("The Jira plan changed before the decision was saved.")
-        if decision.get("decision") not in {"approved", "changes_requested", "rejected"}:
-            raise ValueError("Invalid Jira plan decision.")
-        request = latest_jira_approval(state)
-        assert request is not None
+        decision, approvals = _review_decision(state, "jira_plan")
         result: dict[str, Any] = {
-            "approval_requests": [*state.get("approval_requests", []), {
-                **request,
-                **pending,
-                "decision": decision["decision"],
-                "decided_at": _utc_now(),
-                "actor": decision.get("actor", "user"),
-            }],
+            "approval_requests": approvals,
             "jira_plan_feedback": decision.get("feedback", ""),
             "status": "running",
         }
@@ -376,7 +354,7 @@ def build_graph(
         return result
 
     def route_after_jira_approval(state: WorkflowState) -> Literal["create", "revise", "reject"]:
-        approval = latest_jira_approval(state)
+        approval = latest_approval(state, "jira_plan")
         decision = approval["decision"] if approval else state.get("jira_plan_decision")
         if decision == "approved":
             return "create"
@@ -387,7 +365,7 @@ def build_graph(
     def create_jira_issues(state: WorkflowState) -> dict[str, Any]:
         client = jira_client_builder()
         plan = JiraPlan.model_validate(state["jira_plan"])
-        approval = latest_jira_approval(state)
+        approval = latest_approval(state, "jira_plan")
         if isinstance(client, JiraRestClient) and approval and approval["decision"] == "approved" and not approval.get("approval_id"):
             created = client.create_plan(run_id=state["run_id"], plan=plan, legacy_reconcile_only=True)
         else:
@@ -441,32 +419,13 @@ def build_graph(
             "status": "waiting_for_user",
             "approval_requests": [
                 *state.get("approval_requests", []),
-                {
-                    "approval_type": "architecture",
-                    "decision": "pending",
-                    "requested_at": _utc_now(),
-                    "artifact_hash": _artifact_hash(state.get("architecture", {})),
-                },
+                new_approval(state, "architecture", _utc_now()),
             ],
             "events": [_event("architecture", "Technical architecture is ready for approval before code generation.", "approval")],
         }
 
     def approve_architecture(state: WorkflowState) -> dict[str, Any]:
-        decision = interrupt(
-            {
-                "kind": "architecture_approval",
-                "architecture": state.get("architecture", {}),
-                "choices": ["approved", "changes_requested", "rejected"],
-            }
-        )
-        approvals = list(state.get("approval_requests", []))
-        if approvals:
-            approvals[-1] = {
-                **approvals[-1],
-                "decision": decision["decision"],
-                "decided_at": _utc_now(),
-                "actor": decision.get("actor", "user"),
-            }
+        decision, approvals = _review_decision(state, "architecture")
         result: dict[str, Any] = {
             "approval_requests": approvals,
             "architecture_approved": decision["decision"] == "approved",
@@ -479,9 +438,11 @@ def build_graph(
         return result
 
     def route_after_architecture_approval(state: WorkflowState) -> Literal["coding", "revise", "reject"]:
-        if state.get("architecture_approved"):
+        review = latest_approval(state, "architecture")
+        decision = review["decision"] if review else "approved" if state.get("architecture_approved") else "rejected"
+        if decision == "approved":
             return "coding"
-        if state.get("architecture_revision_count", 0) <= 2 and state.get("architecture_feedback"):
+        if decision == "changes_requested" and state.get("architecture_revision_count", 0) <= 2:
             return "revise"
         return "reject"
 
@@ -555,27 +516,28 @@ def build_graph(
         uncontextualized_targets = {
             item.path for item in change.files if item.path in existing_paths and item.path not in editable_paths
         }
-        if uncontextualized_targets and not coding_context_repair:
-            raise ValueError(
-                "The coding model targeted existing files outside its editable context: "
-                + ", ".join(sorted(uncontextualized_targets))
-            )
         if uncontextualized_targets:
+            raise ValueError("The coding response tried to edit files outside its editable context.")
+        if change.request_context:
+            requested = set(change.request_context)
+            if not requested <= existing_paths - editable_paths:
+                raise ValueError("The coding model requested files outside the available workspace context.")
+            if not coding_context_repair:
+                raise ValueError("The coding model requested more context after its single allowed call.")
             target_files = workspace.inspect(
-                candidates=[item for item in ranked if item["path"] in uncontextualized_targets],
+                candidates=[item for item in ranked if item["path"] in requested],
             )
             context_hashes.update({item["path"]: item["sha256"] for item in target_files})
             retrieved = CodeRetriever.include_existing_edit_targets(
                 result=retrieved,
                 files=target_files,
-                paths=uncontextualized_targets,
+                paths=requested,
             )
             task_for_model = {
                 **task_for_model,
                 "context_repair_feedback": (
-                    "The previous response targeted an existing file that was not in the editable context. "
-                    "That complete file is now supplied and marked editable. Rework this task using the supplied "
-                    "file content; do not overwrite any other existing path unless it is marked editable."
+                    "The requested complete files are now supplied and marked editable. Return file changes "
+                    "using only the supplied context. The task has no further context requests available."
                 ),
             }
             first_attempt_metadata = model_metadata
@@ -584,6 +546,8 @@ def build_graph(
                 architecture=state.get("architecture", {}),
                 current_files=retrieved["context_files"],
             )
+            if change.request_context:
+                raise ValueError("The coding model exhausted its context request after one follow-up.")
             editable_paths = {
                 item["path"] for item in retrieved["context_files"] if item.get("editable")
             }
@@ -592,8 +556,7 @@ def build_graph(
             }
             if repeated_uncontextualized_targets:
                 raise ValueError(
-                    "The coding model again targeted existing files outside its editable context: "
-                    + ", ".join(sorted(repeated_uncontextualized_targets))
+                    "The follow-up coding response tried to edit files outside its editable context."
                 )
             model_metadata = {
                 **model_metadata,
@@ -657,21 +620,39 @@ def build_graph(
 
     def verify_generated_code(state: WorkflowState) -> dict[str, Any]:
         workspace = workspace_builder(state["run_id"])
-        verification_activity.report(state["run_id"], "Inspecting generated files and project setup")
-        files = workspace.inspect()
-        test_report = verifier.run(workspace)
-        verification_activity.report(state["run_id"], "Reviewing Jira acceptance criteria")
-        criteria_report = acceptance_review.review(
-            tasks=state.get("coding_tasks", []),
-            files=files,
-            checks=test_report["checks"],
-            design=state.get("design_spec", {}),
-        )
-        assessments = link_runtime_evidence(criteria_report.get("assessments", []), test_report["checks"])
-        overall = verification_status(test_report["status"], criteria_report.get("status"), assessments)
+        tasks = state.get("coding_tasks", [])
+        digest = None
+        criteria_report: dict[str, Any] = {
+            "status": "needs_human",
+            "reason": "Source review requires a workspace snapshot that passes the security scan.",
+        }
+        verification_activity.report(state["run_id"], "Capturing and scanning the verification workspace")
+        try:
+            with capture_verification_snapshot(workspace) as captured:
+                digest = captured.digest
+                if captured.security_findings:
+                    test_report = {"status": "failed", "checks": [snapshot_security_report(captured)]}
+                else:
+                    test_report = verifier.run(captured)
+                    verification_activity.report(state["run_id"], "Reviewing Jira acceptance criteria")
+                    criteria_report = acceptance_review.review(
+                        tasks=tasks,
+                        files=inspect_acceptance_sources(captured, tasks),
+                        checks=test_report["checks"],
+                        design=state.get("design_spec", {}),
+                    )
+        except VerificationSnapshotError as exc:
+            test_report = snapshot_failure_report(str(exc))
+        if digest:
+            test_report = {**test_report, "workspace_digest": digest,
+                           "checks": [{**check, "workspace_digest": digest} for check in test_report["checks"]]}
+        rows = [{**row, "workspace_digest": digest} for row in criteria_report.get("assessments", [])]
+        assessments = link_runtime_evidence(rows, test_report["checks"])
+        overall = verification_status(test_report["status"], criteria_report.get("status"), assessments, digest)
         return {
             "current_stage": "verification",
             "status": "completed",
+            "errors": [error for error in state.get("errors", []) if error["code"] != "VERIFICATION_FAILED"],
             "test_results": test_report,
             "lint_results": [item for item in test_report["checks"] if item["kind"] == "lint"],
             "typecheck_results": [item for item in test_report["checks"] if item["kind"] == "typecheck"],
@@ -682,14 +663,15 @@ def build_graph(
                 "criteria_review_status": criteria_report.get("status"),
                 "criteria_review_reason": criteria_report.get("reason"),
                 "frontend_bootstrap_available": test_report.get("frontend_bootstrap_available", False),
+                "workspace_digest": digest,
                 "completed_at": _utc_now(),
             },
             "events": [_event("verification", f"Verification finished with status: {overall}.", "error" if overall == "failed" else "info")],
         }
 
     def architecture_rejected(state: WorkflowState) -> dict[str, Any]:
-        decision = "changes_requested" if state.get("architecture_feedback") else "rejected"
-        if decision == "changes_requested":
+        review = latest_approval(state, "architecture")
+        if review and review["decision"] == "changes_requested":
             return {
                 "status": "failed",
                 "errors": [
@@ -701,7 +683,8 @@ def build_graph(
         return {"status": "rejected", "events": [_event("architecture", "Architecture was rejected; no code was generated.", "warning")]}
 
     def jira_plan_rejected(state: WorkflowState) -> dict[str, Any]:
-        decision = state.get("jira_plan_decision", "rejected")
+        review = latest_approval(state, "jira_plan")
+        decision = review["decision"] if review else state.get("jira_plan_decision", "rejected")
         if decision == "changes_requested":
             return {
                 "status": "failed",

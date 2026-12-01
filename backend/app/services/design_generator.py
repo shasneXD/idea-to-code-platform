@@ -273,13 +273,16 @@ class OpenAIDesignGenerator:
     def __init__(self) -> None:
         from openai import OpenAI
 
-        self.client = OpenAI(api_key=settings.openai_api_key)
+        self.client = OpenAI(
+            api_key=settings.openai_api_key, timeout=settings.openai_request_timeout_seconds, max_retries=0,
+        )
 
     def generate(self, *, idea: str, requirements: dict, feedback: str = "") -> DesignSpec:
         started = perf_counter()
         try:
             response = self.client.responses.parse(
                 model=settings.openai_model,
+                max_output_tokens=settings.openai_max_output_tokens,
                 input=[
                     {
                         "role": "system",
@@ -303,13 +306,10 @@ class OpenAIDesignGenerator:
                 ],
                 text_format=ModelDesignSpec,
             )
-        except BadRequestError as exc:
-            logger.exception("design_model_call_failed", extra={"provider": "openai", "model": settings.openai_model})
-            if exc.code == "invalid_json_schema":
+        except Exception as exc:
+            logger.warning("design_model_call_failed", extra={"model": settings.openai_model, "failure_type": type(exc).__name__})
+            if isinstance(exc, BadRequestError) and exc.code == "invalid_json_schema":
                 raise DesignSchemaError("OpenAI rejected the design response schema.") from exc
-            raise
-        except Exception:
-            logger.exception("design_model_call_failed", extra={"provider": "openai", "model": settings.openai_model})
             raise
         usage = response.usage
         logger.info(

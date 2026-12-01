@@ -4,6 +4,8 @@ const stages = ['Requirements', 'Design', 'Jira plan', 'Code', 'Review']
 const apiBase = import.meta.env.VITE_API_URL ?? 'http://localhost:8000'
 const LAST_RUN_KEY = 'idea-to-code:last-run-id'
 const LAST_IDEA_KEY = 'idea-to-code:last-idea'
+const SESSION_EXPIRED = 'idea-to-code:session-expired'
+let accessToken = ''
 
 type Clarification = { id: string; question: string; why_it_matters: string }
 type RequirementDraft = {
@@ -35,7 +37,7 @@ const evidenceLabels = {
   source: 'Source review', test_suite: 'Project tests', woocommerce_cart_totals: 'WooCommerce cart totals',
   woocommerce_variation_stock: 'WooCommerce variation stock', local_preview: 'Local WordPress preview', manual: 'Human confirmation',
 }
-type CriterionEvidence = { criterion_id: string; target: string; evidence_type: keyof typeof evidenceLabels }
+type CriterionEvidence = { criterion_id: string; target: string; evidence_type: keyof typeof evidenceLabels; source_paths?: string[]; check_id?: string | null }
 type JiraTask = { summary: string; description: string; acceptance_criteria: string[]; acceptance_evidence?: CriterionEvidence[] }
 type JiraStory = { summary: string; description: string; acceptance_criteria: string[]; tasks: JiraTask[] }
 type JiraPlan = { epic_summary: string; epic_description: string; stories: JiraStory[]; planning_notes: string[] }
@@ -55,24 +57,35 @@ type CodingTask = { jira_task_key: string; summary: string; status: string; impl
 type VerificationCheck = { name: string; kind: string; status: string; command?: string[] | null; duration_ms?: number; summary?: string; output?: string }
 type AcceptanceAssessment = Partial<CriterionEvidence> & {
   jira_task_key: string; criterion: string; status: 'met' | 'not_met' | 'unclear'; evidence_paths: string[];
-  evidence_checks?: string[]; evidence_snippets?: { path: string; quote: string }[]; explanation: string;
+  evidence_checks?: string[]; evidence_snippets?: { path: string; quote: string }[]; explanation: string; workspace_digest?: string | null;
 }
 const verificationStatusLabels: Record<string, string> = { passed: 'Passed', failed: 'Failed', needs_human: 'Not verified' }
-function criterionStatusLabel(item: AcceptanceAssessment) {
+function criterionStatusLabel(item: AcceptanceAssessment, digest?: string | null) {
+  if (!digest || item.workspace_digest !== digest) return 'Not verified'
   if (item.status === 'not_met') return 'Not met'
-  const proof = item.evidence_type === 'source' ? item.evidence_snippets : item.evidence_checks
-  return item.status === 'met' && item.criterion_id && proof?.length ? 'Met' : 'Not verified'
+  const proof = item.evidence_type === 'source'
+    ? item.evidence_snippets?.length && item.evidence_snippets.every(snippet => item.source_paths?.includes(snippet.path))
+    : item.check_id && item.evidence_checks?.length
+  return item.status === 'met' && item.criterion_id && proof ? 'Met' : 'Not verified'
 }
-type PendingAction = {
-  kind: 'clarification' | 'requirements_approval' | 'retry_design' | 'design_approval' | 'jira_plan_approval' | 'architecture_approval'
-  questions?: Clarification[]
+type ApprovalKind = 'requirements_approval' | 'design_approval' | 'jira_plan_approval' | 'architecture_approval'
+type ApprovalDecision = 'approved' | 'changes_requested' | 'rejected'
+type ApprovalAction = { kind: ApprovalKind; approval_id: string; artifact_hash: string }
+type PendingAction = (ApprovalAction & { can_request_changes: boolean; questions?: never })
+  | { kind: 'clarification' | 'retry_design'; questions?: Clarification[] }
+type RecoveryKind = 'retry_jira_plan' | 'retry_jira_creation' | 'retry_architecture' | 'retry_coding' | 'recover_coding' | 'resume_workflow'
+type AvailableAction = { kind: RecoveryKind } | ApprovalAction
+const approvalEndpoints: Record<ApprovalKind, string> = {
+  requirements_approval: 'requirements',
+  design_approval: 'design',
+  jira_plan_approval: 'jira',
+  architecture_approval: 'architecture',
 }
-type RecoveryKind = 'retry_jira_plan' | 'retry_jira_creation' | 'retry_architecture' | 'retry_coding' | 'recover_coding'
-type AvailableAction = { kind: RecoveryKind } | { kind: 'jira_plan_approval'; approval_id: string; artifact_hash: string }
 const deliveryRecovery = {
   retry_jira_plan: { path: '/jira/plan/retry', label: 'Retry Jira plan drafting' },
   retry_jira_creation: { path: '/jira/retry', label: 'Retry Jira creation' },
   retry_architecture: { path: '/architecture/retry', label: 'Retry architecture drafting' },
+  resume_workflow: { path: '/resume', label: 'Resume saved workflow' },
 }
 type Run = {
   run_id: string
@@ -97,8 +110,9 @@ type Run = {
   test_results?: { status: string; checks: VerificationCheck[] }
   acceptance_criteria_results?: AcceptanceAssessment[]
   acceptance_evidence_action?: { source_criteria_count: number } | null
-  verification_results?: { status: string; local_preview?: { verified_at: string; url: string; theme: string }; source_evidence_note?: string; criteria_review_status?: string; criteria_review_reason?: string; frontend_bootstrap_available?: boolean }
+  verification_results?: { status: string; workspace_digest?: string | null; local_preview?: { verified_at: string; url: string; theme: string }; source_evidence_note?: string; criteria_review_status?: string; criteria_review_reason?: string; frontend_bootstrap_available?: boolean }
   verification_activity?: string | null
+  verification_pending?: boolean
   verification_after_setup?: boolean
   wordpress_setup?: { themes: string[]; local_preview_available?: boolean; ready: boolean; first_check: boolean; dependency_recheck?: boolean; order_check_pending?: boolean; install_command: string } | null
   frontend_setup_path?: string
@@ -123,20 +137,35 @@ class ApiError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = accessToken
+  const headers = new Headers(init?.headers)
+  if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
+  if (token && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${token}`)
   const response = await fetch(`${apiBase}${path}`, {
     ...init,
-    headers: { 'Content-Type': 'application/json', ...init?.headers },
+    headers,
   })
+  if (token && token !== accessToken) throw new ApiError('Your session ended.', 401)
   if (!response.ok) {
     const detail = await response.json().catch(() => null) as { detail?: string | { message?: string } } | null
     const message = typeof detail?.detail === 'string' ? detail.detail : detail?.detail?.message
+    if (response.status === 401 && token && token === accessToken) {
+      accessToken = ''
+      window.dispatchEvent(new Event(SESSION_EXPIRED))
+    }
     throw new ApiError(message ?? `API returned ${response.status}`, response.status)
   }
-  return response.json() as Promise<T>
+  const data = await response.json() as T
+  if (token && token !== accessToken) throw new ApiError('Your session ended.', 401)
+  return data
 }
 
 export default function App() {
-  const [idea, setIdea] = useState(() => window.localStorage.getItem(LAST_IDEA_KEY) ?? '')
+  const [accessMode, setAccessMode] = useState<'checking' | 'local' | 'bearer'>('checking')
+  const [actor, setActor] = useState<string | null>(null)
+  const [tokenInput, setTokenInput] = useState('')
+  const accessReady = accessMode === 'local' || actor !== null
+  const [idea, setIdea] = useState('')
   const [run, setRun] = useState<Run | null>(null)
   const [answers, setAnswers] = useState<Record<string, string>>({})
   const [feedback, setFeedback] = useState('')
@@ -173,28 +202,88 @@ export default function App() {
 
   useEffect(() => {
     let active = true
-    const runId = new URLSearchParams(window.location.search).get('run') || window.localStorage.getItem(LAST_RUN_KEY)
-    if (runId) {
-      request<Run>(`/api/runs/${encodeURIComponent(runId)}`)
-        .then(savedRun => { if (active) setRun(savedRun) })
-        .catch(() => { if (active) setError('Your saved run could not be restored. Check that the API is running; its checkpoint remains on disk.') })
-    }
+    request<{authentication_required: boolean}>('/api/access')
+      .then(mode => {
+        if (!active) return
+        setAccessMode(mode.authentication_required ? 'bearer' : 'local')
+        if (!mode.authentication_required) setIdea(window.localStorage.getItem(LAST_IDEA_KEY) ?? '')
+      })
+      .catch(() => { if (active) setError('Could not connect to the API.') })
     return () => { active = false }
   }, [])
 
   useEffect(() => {
+    function sessionExpired() {
+      setActor(null)
+      setRun(null)
+      setIdea('')
+      setAnswers({})
+      setFeedback('')
+      setError('Your session ended. Enter an access token to continue.')
+    }
+    window.addEventListener(SESSION_EXPIRED, sessionExpired)
+    return () => window.removeEventListener(SESSION_EXPIRED, sessionExpired)
+  }, [])
+
+  useEffect(() => {
+    if (!accessReady) return
+    let active = true
+    const runId = new URLSearchParams(window.location.search).get('run') ||
+      (accessMode === 'local' ? window.localStorage.getItem(LAST_RUN_KEY) : null)
+    if (runId) {
+      request<Run>(`/api/runs/${encodeURIComponent(runId)}`)
+        .then(savedRun => { if (active) setRun(savedRun) })
+        .catch((cause: unknown) => { if (active) setError(cause instanceof Error ? cause.message : 'The saved run could not be restored.') })
+    }
+    return () => { active = false }
+  }, [accessMode, accessReady])
+
+  useEffect(() => {
     if (run) {
-      window.localStorage.setItem(LAST_RUN_KEY, run.run_id)
-      window.localStorage.setItem(LAST_IDEA_KEY, run.idea)
+      if (accessMode === 'local') {
+        window.localStorage.setItem(LAST_RUN_KEY, run.run_id)
+        window.localStorage.setItem(LAST_IDEA_KEY, run.idea)
+      }
       const url = new URL(window.location.href)
       url.searchParams.set('run', run.run_id)
       window.history.replaceState(null, '', url)
     }
-  }, [run])
+  }, [accessMode, run])
 
   useEffect(() => {
-    if (!run) window.localStorage.setItem(LAST_IDEA_KEY, idea)
-  }, [idea, run])
+    if (accessMode === 'local' && !run) window.localStorage.setItem(LAST_IDEA_KEY, idea)
+  }, [accessMode, idea, run])
+
+  async function signIn(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const token = tokenInput.trim()
+    if (!token) return
+    setBusy(true)
+    setError('')
+    try {
+      const session = await request<{actor: string}>('/api/session', { headers: { Authorization: `Bearer ${token}` } })
+      accessToken = token
+      setTokenInput('')
+      setActor(session.actor)
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Could not sign in.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function signOut() {
+    accessToken = ''
+    setActor(null)
+    setRun(null)
+    setIdea('')
+    setAnswers({})
+    setFeedback('')
+    setError('')
+    const url = new URL(window.location.href)
+    url.searchParams.delete('run')
+    window.history.replaceState(null, '', url)
+  }
 
   async function startRun(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -233,25 +322,6 @@ export default function App() {
     }
   }
 
-  async function decideRequirements(decision: 'approved' | 'changes_requested' | 'rejected') {
-    if (!run) return
-    setBusy(true)
-    setError('')
-    try {
-      const updated = await request<Run>(`/api/runs/${run.run_id}/requirements/approval`, {
-        method: 'POST',
-        body: JSON.stringify({ decision, feedback }),
-      })
-      setRun(updated)
-      setFeedback('')
-      setAnswers(Object.fromEntries(updated.clarification_questions.map(question => [question.id, ''])))
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not update the requirements')
-    } finally {
-      setBusy(false)
-    }
-  }
-
   async function retryDesign() {
     if (!run || busy) return
     setBusy(true)
@@ -265,47 +335,33 @@ export default function App() {
     }
   }
 
-  async function decideDesign(decision: 'approved' | 'changes_requested' | 'rejected') {
-    if (!run) return
+  async function decideApproval(kind: ApprovalKind, decision: ApprovalDecision) {
+    const review = run?.pending_action
+    if (!run || busy || !review || review.kind !== kind || !('approval_id' in review)) return
+    const path = `/api/runs/${encodeURIComponent(run.run_id)}`
     setBusy(true)
     setError('')
     try {
-      const updated = await request<Run>(`/api/runs/${run.run_id}/design/approval`, {
+      const updated = await request<Run>(`${path}/${approvalEndpoints[kind]}/approval`, {
         method: 'POST',
-        body: JSON.stringify({ decision, feedback }),
+        body: JSON.stringify({ decision, feedback, approval_id: review.approval_id, artifact_hash: review.artifact_hash }),
       })
       setRun(updated)
       setFeedback('')
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not update the design')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function decideJiraPlan(decision: 'approved' | 'changes_requested' | 'rejected') {
-    if (!run || !jiraApproval) return
-    const path = `/api/runs/${run.run_id}`
-    setBusy(true)
-    setError('')
-    try {
-      const updated = await request<Run>(`${path}/jira/approval`, {
-        method: 'POST',
-        body: JSON.stringify({ decision, feedback, approval_id: jiraApproval.approval_id, artifact_hash: jiraApproval.artifact_hash }),
-      })
-      setRun(updated)
-      setFeedback('')
+      setAnswers(Object.fromEntries((updated.clarification_questions ?? []).map(question => [question.id, ''])))
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 409) {
         try {
-          setRun(await request<Run>(path))
+          const current = await request<Run>(path)
+          setRun(current)
           setFeedback('')
+          setAnswers(Object.fromEntries((current.clarification_questions ?? []).map(question => [question.id, ''])))
         } catch {
           setError(`${cause.message} Refresh the page to load the current review.`)
           return
         }
       }
-      setError(cause instanceof Error ? cause.message : 'Could not update the Jira plan')
+      setError(cause instanceof Error ? cause.message : 'Could not save the review decision')
     } finally {
       setBusy(false)
     }
@@ -319,24 +375,6 @@ export default function App() {
       setRun(await request<Run>(`/api/runs/${run.run_id}${deliveryRecovery[kind].path}`, { method: 'POST' }))
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not resume the run')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function decideArchitecture(decision: 'approved' | 'changes_requested' | 'rejected') {
-    if (!run) return
-    setBusy(true)
-    setError('')
-    try {
-      const updated = await request<Run>(`/api/runs/${run.run_id}/architecture/approval`, {
-        method: 'POST',
-        body: JSON.stringify({ decision, feedback }),
-      })
-      setRun(updated)
-      setFeedback('')
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not update the architecture')
     } finally {
       setBusy(false)
     }
@@ -449,8 +487,9 @@ export default function App() {
   const needsApproval = run?.pending_action?.kind === 'requirements_approval'
   const lastError = run?.errors?.[run.errors.length - 1]
   const needsDesignApproval = run?.pending_action?.kind === 'design_approval'
-  const jiraApproval = run?.available_actions?.find(action => action.kind === 'jira_plan_approval')
-  const recovery = run?.available_actions?.find(action => action.kind !== 'jira_plan_approval')?.kind
+  const jiraApproval = run?.pending_action?.kind === 'jira_plan_approval'
+  const canRequestChanges = run?.pending_action && 'can_request_changes' in run.pending_action && run.pending_action.can_request_changes
+  const recovery = run?.available_actions?.find(action => !('approval_id' in action))?.kind
   const confirmedJira = run?.jira_issue_map ?? run?.jira_partial_issue_map
   const needsArchitectureApproval = run?.pending_action?.kind === 'architecture_approval'
   const stageIndex: Record<string, number> = { requirements: 0, clarification: 0, design: 1, planning: 2, architecture: 2, coding: 3, verification: 4, github: 4, deployment: 5, complete: 5 }
@@ -463,14 +502,23 @@ export default function App() {
       <h1>From a spark to<br /><em>something real.</em></h1>
       <p className="intro">Describe what you want to build. Follow the reviews from product requirements through code and verification.</p>
       <div className="journey" aria-label="Build workflow">{stages.map((stage, index) => <div className="journey-step" key={stage}><span className={index === activeStage ? 'step-number active' : 'step-number'}>{String(index + 1).padStart(2, '0')}</span><span>{stage}</span>{index < stages.length - 1 && <b>—</b>}</div>)}</div>
-      <form className="idea-card" onSubmit={startRun}>
+      {accessMode === 'checking' && (error
+        ? <button className="secondary-button" onClick={() => window.location.reload()}>Retry API connection</button>
+        : <p role="status">Connecting to the API…</p>)}
+      {accessMode === 'bearer' && !actor && <form className="idea-card" onSubmit={signIn}>
+        <label className="question" htmlFor="access-token"><strong>Workspace access token</strong></label>
+        <input id="access-token" type="password" value={tokenInput} onChange={event => setTokenInput(event.target.value)} maxLength={256} autoComplete="off" required />
+        <div className="form-footer"><span>Use the token issued for your account.</span><button disabled={busy || !tokenInput.trim()}>Sign in</button></div>
+      </form>}
+      {actor && <p><span>Signed in as {actor}</span> <button className="text-button" disabled={busy} onClick={signOut}>Sign out</button></p>}
+      {accessReady && <form className="idea-card" onSubmit={startRun}>
         <label htmlFor="idea">WHAT WOULD YOU LIKE TO CREATE?</label>
         <textarea id="idea" value={idea} onChange={event => setIdea(event.target.value)} minLength={8} maxLength={4000} placeholder="For example: Create a website for my flower shop, where customers can browse seasonal bouquets and place an order…" required />
         <div className="form-footer"><span>Start with the rough idea. We’ll clarify the details together.</span><button disabled={busy || idea.trim().length < 8}>{submitting && !verificationAction ? 'Starting…' : <>Start building <span>↗</span></>}</button></div>
-      </form>
-      <label className="restore-run">Have an approved run backup? Restore it here<input type="file" accept="application/json,.json" onChange={importBackup} disabled={busy} /></label>
+      </form>}
+      {accessMode === 'local' && <label className="restore-run">Have an approved run backup? Restore it here<input type="file" accept="application/json,.json" onChange={importBackup} disabled={busy} /></label>}
       {error && <p className="error" role="alert">{error}</p>}
-      {run && <section className="run-card" aria-live="polite">
+      {accessReady && run && <section className="run-card" aria-live="polite">
         <div className="run-heading"><div><div className="eyebrow">REQUIREMENTS WORKFLOW</div><h2>{run.idea}</h2><p>Run ID <code>{run.run_id}</code></p></div><div className="run-state"><span>{run.status.replaceAll('_', ' ')}</span><small>Stage: {run.current_stage}</small></div></div>
 
         {needsClarification && <form className="review-panel" onSubmit={submitAnswers}>
@@ -501,7 +549,7 @@ export default function App() {
           <h3>Review the requirements</h3>
           <p>Approval records your decision and completes this milestone. Downstream design and Jira work will use this approved draft.</p>
           <label className="question"><strong>Request changes</strong><small>Describe any edits before asking for another draft.</small><textarea value={feedback} onChange={event => setFeedback(event.target.value)} placeholder="Optional unless requesting changes" /></label>
-          <div className="approval-actions"><button className="action-button" disabled={busy} onClick={() => decideRequirements('approved')}>Approve requirements</button><button className="secondary-button" disabled={busy || !feedback.trim()} onClick={() => decideRequirements('changes_requested')}>Request changes</button><button className="text-button" disabled={busy} onClick={() => decideRequirements('rejected')}>Reject draft</button></div>
+          <div className="approval-actions"><button className="action-button" disabled={busy} onClick={() => decideApproval('requirements_approval', 'approved')}>Approve requirements</button>{canRequestChanges && <button className="secondary-button" disabled={busy || !feedback.trim()} onClick={() => decideApproval('requirements_approval', 'changes_requested')}>Request changes</button>}<button className="text-button" disabled={busy} onClick={() => decideApproval('requirements_approval', 'rejected')}>Reject draft</button></div>
         </section>}
 
         {run.pending_action?.kind === 'retry_design' && <section className="review-panel">
@@ -533,7 +581,7 @@ export default function App() {
           <h3>Review the design specification</h3>
           <p>Approve it to make this design the input for the Jira planning milestone. Suggested styles and unresolved questions are labeled above.</p>
           <label className="question"><strong>Request design changes</strong><small>Describe edits; the workflow allows at most two automated revision passes.</small><textarea value={feedback} onChange={event => setFeedback(event.target.value)} placeholder="Optional unless requesting changes" /></label>
-          <div className="approval-actions"><button className="action-button" disabled={busy} onClick={() => decideDesign('approved')}>Approve design</button><button className="secondary-button" disabled={busy || !feedback.trim()} onClick={() => decideDesign('changes_requested')}>Request changes</button><button className="text-button" disabled={busy} onClick={() => decideDesign('rejected')}>Reject design</button></div>
+          <div className="approval-actions"><button className="action-button" disabled={busy} onClick={() => decideApproval('design_approval', 'approved')}>Approve design</button>{canRequestChanges && <button className="secondary-button" disabled={busy || !feedback.trim()} onClick={() => decideApproval('design_approval', 'changes_requested')}>Request changes</button>}<button className="text-button" disabled={busy} onClick={() => decideApproval('design_approval', 'rejected')}>Reject design</button></div>
         </section>}
 
         {run.jira_plan && <section className="jira-panel">
@@ -549,7 +597,10 @@ export default function App() {
               <ul>{task.acceptance_criteria.map((criterion, criterionIndex) => {
                 const evidence = task.acceptance_evidence?.[criterionIndex]
                 return <li key={evidence?.criterion_id ?? `${criterionIndex}-${criterion}`}>{criterion}
-                  {evidence && <small> · {evidenceLabels[evidence.evidence_type]} · {evidence.target}</small>}
+                  {evidence && <small> · {evidenceLabels[evidence.evidence_type]} · {evidence.target}
+                    {evidence.source_paths?.length ? <> · {evidence.source_paths.join(', ')}</>
+                      : evidence.check_id ? <> · {evidence.check_id}</>
+                      : evidence.evidence_type !== 'manual' && <> · Binding required</>}</small>}
                 </li>
               })}</ul>
             </div>)}</div>
@@ -561,7 +612,7 @@ export default function App() {
             {!run.integrations?.jira_configured && <p className="integration-notice">Jira is not configured yet. Add JIRA_BASE_URL, JIRA_EMAIL, JIRA_API_TOKEN, and JIRA_PROJECT_KEY to the .env file in the repository root, then restart the API. The plan stays saved while you configure access.</p>}
             {run.integrations?.jira_destination_changed && <p className="integration-notice">The Jira destination changed after this plan was drafted. Request a plan revision or restore the original destination.</p>}
             {(run.jira_plan_revision_count ?? 0) < 2 && <label className="question"><strong>Request plan changes</strong><small>{run.integrations?.jira_revision_help ?? 'Explain any scope or acceptance-criteria changes.'}</small><textarea value={feedback} onChange={event => setFeedback(event.target.value)} placeholder="Optional unless requesting changes" /></label>}
-            <div className="approval-actions"><button className="action-button" disabled={busy || !run.integrations?.jira_configured || run.integrations.jira_destination_changed} onClick={() => decideJiraPlan('approved')}>Approve and create Jira issues</button>{(run.jira_plan_revision_count ?? 0) < 2 && <button className="secondary-button" disabled={busy || !feedback.trim()} onClick={() => decideJiraPlan('changes_requested')}>Request changes</button>}<button className="text-button" disabled={busy} onClick={() => decideJiraPlan('rejected')}>Reject plan</button></div>
+            <div className="approval-actions"><button className="action-button" disabled={busy || !run.integrations?.jira_configured || run.integrations.jira_destination_changed} onClick={() => decideApproval('jira_plan_approval', 'approved')}>Approve and create Jira issues</button>{canRequestChanges && <button className="secondary-button" disabled={busy || !feedback.trim()} onClick={() => decideApproval('jira_plan_approval', 'changes_requested')}>Request changes</button>}<button className="text-button" disabled={busy} onClick={() => decideApproval('jira_plan_approval', 'rejected')}>Reject plan</button></div>
           </section>}
         </section>}
 
@@ -587,7 +638,7 @@ export default function App() {
           {needsArchitectureApproval && <>
             <p>Review and approve this architecture before any code-generation API calls. Code generation requires OpenAI API billing and an API key.</p>
             <label className="question"><strong>Request architecture changes</strong><small>Explain the changes before requesting a revision.</small><textarea value={feedback} onChange={event => setFeedback(event.target.value)} placeholder="Optional unless requesting changes" /></label>
-            <div className="approval-actions"><button className="action-button" disabled={busy} onClick={() => decideArchitecture('approved')}>Approve architecture and start coding</button><button className="secondary-button" disabled={busy || !feedback.trim()} onClick={() => decideArchitecture('changes_requested')}>Request changes</button><button className="text-button" disabled={busy} onClick={() => decideArchitecture('rejected')}>Reject architecture</button></div>
+            <div className="approval-actions"><button className="action-button" disabled={busy} onClick={() => decideApproval('architecture_approval', 'approved')}>Approve architecture and start coding</button>{canRequestChanges && <button className="secondary-button" disabled={busy || !feedback.trim()} onClick={() => decideApproval('architecture_approval', 'changes_requested')}>Request changes</button>}<button className="text-button" disabled={busy} onClick={() => decideApproval('architecture_approval', 'rejected')}>Reject architecture</button></div>
           </>}
         </section>}
 
@@ -605,6 +656,10 @@ export default function App() {
         </section>}
 
         {verifying && <p role="status" className="completion-note">{step || run.verification_activity || 'Requesting verification…'}</p>}
+        {run.verification_pending && !verifying && <section className="review-panel">
+          <h3>Verification is ready to resume</h3>
+          <button className="action-button" disabled={busy} onClick={() => runVerification()}>Resume verification</button>
+        </section>}
         {run.status === 'completed' && run.current_stage === 'coding' && <section className="review-panel">
           <div className="eyebrow">MILESTONE 6 · TEST AND REVIEW</div>
           <h3>Coding is complete. Verify the saved workspace.</h3>
@@ -613,6 +668,9 @@ export default function App() {
         </section>}
         {run.verification_results && <section ref={verificationPanel} className="review-panel verification-panel">
           <div className="eyebrow">{run.verification_after_setup || run.wordpress_setup?.first_check || verifying ? 'PREVIOUS VERIFICATION' : 'VERIFICATION'} · {verificationStatusLabels[run.verification_results.status] ?? run.verification_results.status.replaceAll('_', ' ')}</div>
+          {run.verification_results.workspace_digest
+            ? <p>Workspace snapshot <code>{run.verification_results.workspace_digest.slice(0, 12)}</code>. Reverify after editing the workspace.</p>
+            : <p>This saved report has no workspace snapshot digest. Reverify to confirm the evidence.</p>}
           {run.verification_after_setup && !verifying && <div role="status" className="requirement-list">
             <strong>Frontend setup is ready</strong>
             <p>The report below predates setup. Install the dependencies in a second terminal, then select “Verify frontend setup”.</p>
@@ -629,8 +687,8 @@ npm install --ignore-scripts`}</pre>
               <p>Start Docker and build the verification image, then return here to run the theme checks.</p>
               <pre>{run.wordpress_setup.install_command}</pre>
             </>}
-            {run.verification_results.status !== 'passed' && (run.wordpress_setup.first_check || (run.retry_counts?.verification ?? 0) < 2) &&
-              <button className="action-button" disabled={busy} onClick={() => runVerification(true)}>{verifying ? (step || 'Verifying theme…') : run.wordpress_setup.order_check_pending ? 'Verify cart and stock' : 'Verify WordPress theme'}</button>}
+            {!run.verification_pending &&
+              <button className="action-button" disabled={busy} onClick={() => runVerification(true)}>{verifying ? (step || 'Verifying theme…') : run.verification_results.status === 'passed' || (run.retry_counts?.verification ?? 0) >= 2 && !run.wordpress_setup.first_check ? 'Reverify edited workspace' : run.wordpress_setup.order_check_pending ? 'Verify cart and stock' : 'Verify WordPress theme'}</button>}
           </div>}
           {run.wordpress_setup?.local_preview_available && <div className="requirement-list">
             <strong>Local storefront preview</strong>
@@ -653,16 +711,16 @@ npm install --ignore-scripts`}</pre>
             {check.output && <pre>{check.output}</pre>}
           </details>)}
           <h3>Jira acceptance criteria</h3>
-          {run.acceptance_evidence_action && <div className="requirement-list">
+          {run.acceptance_evidence_action && !run.verification_pending && <div className="requirement-list">
             <p>Use the checks recorded for this run.{run.acceptance_evidence_action.source_criteria_count > 0 &&
-              ` One model call will check current workspace files for ${run.acceptance_evidence_action.source_criteria_count} criteria with missing citations.`}</p>
+              ` One model call will check the matching workspace snapshot for ${run.acceptance_evidence_action.source_criteria_count} criteria with missing citations.`}</p>
             <button className="secondary-button" disabled={busy} onClick={() => updateEvidence('evidence')}>{verificationAction === 'evidence' ? 'Updating evidence…' : 'Update acceptance evidence'}</button>
           </div>}
           {run.verification_results.source_evidence_note && <p role="status">{run.verification_results.source_evidence_note}</p>}
           {run.acceptance_criteria_results?.length ? run.acceptance_criteria_results.map((item, index) => <div className="requirement-list" key={`${item.jira_task_key}-${item.criterion_id ?? index}`}>
             {Boolean(item.evidence_checks?.length) && <small>Runtime evidence · {item.evidence_checks?.join(', ')}</small>}
-            {item.evidence_type && <small>{evidenceLabels[item.evidence_type]} · {item.target}</small>}
-            <strong><code>{item.jira_task_key}</code> · {criterionStatusLabel(item)}</strong><p>{item.criterion}</p><small>{item.explanation}</small>
+            {item.evidence_type && <small>{evidenceLabels[item.evidence_type]} · {item.target}{item.source_paths?.length ? <> · {item.source_paths.join(', ')}</> : item.check_id ? <> · {item.check_id}</> : null}</small>}
+            <strong><code>{item.jira_task_key}</code> · {criterionStatusLabel(item, run.verification_results?.workspace_digest)}</strong><p>{item.criterion}</p><small>{item.explanation}</small>
             {Boolean(item.evidence_snippets?.length) ? <details><summary>Show cited source</summary>
               {item.evidence_snippets?.map((excerpt, index) => <div key={`${excerpt.path}-${index}`}><code>{excerpt.path}</code><pre>{excerpt.quote}</pre></div>)}
             </details> : item.evidence_paths.length > 0 && <p>Evidence: {item.evidence_paths.map(path => <code key={path}>{path} </code>)}</p>}
@@ -673,11 +731,11 @@ npm install --ignore-scripts`}</pre>
             <p>If the report says no test/build command was found, add the standard React/Vite shell to this saved workspace. It creates only missing setup files and preserves the generated pages.</p>
             <button className="secondary-button" disabled={busy} onClick={createFrontendScaffold}>{verificationAction === 'setup' ? 'Adding setup…' : 'Add frontend project setup'}</button>
           </div>}
-          {run.verification_results.status !== 'passed' && !run.verification_after_setup && !run.wordpress_setup && (run.retry_counts?.verification ?? 0) < 2 && <button className="secondary-button retry-button" disabled={busy} onClick={() => runVerification(true)}>{verifying ? (step || 'Running checks…') : 'Rerun checks after reviewing'}</button>}
+          {!run.verification_pending && !run.verification_after_setup && !run.wordpress_setup && <button className="secondary-button retry-button" disabled={busy} onClick={() => runVerification(true)}>{verifying ? (step || 'Running checks…') : run.verification_results.status === 'passed' || (run.retry_counts?.verification ?? 0) >= 2 ? 'Reverify edited workspace' : 'Rerun checks after reviewing'}</button>}
           {run.verification_results.status === 'passed' && <p className="completion-note">Checks passed and each acceptance criterion has recorded evidence.</p>}
         </section>}
         {run.status === 'completed' && !run.jira_issue_map && <p className="completion-note">Design approved. This run is ready for Jira planning.</p>}
-        {(recovery === 'retry_jira_plan' || recovery === 'retry_jira_creation' || recovery === 'retry_architecture') && <button className="secondary-button retry-button" disabled={busy || (recovery === 'retry_jira_creation' && !run.integrations?.jira_configured)} onClick={() => retryDelivery(recovery)}>{busy ? 'Retrying…' : recovery === 'retry_jira_creation' && lastError?.code === 'JIRA_OUTCOME_UNKNOWN' ? 'Reconcile Jira issues' : deliveryRecovery[recovery].label}</button>}
+        {(recovery === 'retry_jira_plan' || recovery === 'retry_jira_creation' || recovery === 'retry_architecture' || recovery === 'resume_workflow') && <button className="secondary-button retry-button" disabled={busy || (recovery === 'retry_jira_creation' && !run.integrations?.jira_configured)} onClick={() => retryDelivery(recovery)}>{busy ? 'Retrying…' : recovery === 'retry_jira_creation' && lastError?.code === 'JIRA_OUTCOME_UNKNOWN' ? 'Reconcile Jira issues' : deliveryRecovery[recovery].label}</button>}
         {run.status === 'failed' && run.pending_action?.kind !== 'retry_design' && <p className="error" role="alert">{lastError?.message ?? 'The workflow failed. Review its error details before continuing.'}</p>}
       </section>}
     </section>

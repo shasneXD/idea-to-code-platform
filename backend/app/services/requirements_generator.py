@@ -255,7 +255,9 @@ class OpenAIRequirementsGenerator:
     def __init__(self) -> None:
         from openai import OpenAI
 
-        self.client = OpenAI(api_key=settings.openai_api_key)
+        self.client = OpenAI(
+            api_key=settings.openai_api_key, timeout=settings.openai_request_timeout_seconds, max_retries=0,
+        )
 
     def generate(
         self,
@@ -275,6 +277,7 @@ class OpenAIRequirementsGenerator:
         try:
             response = self.client.responses.parse(
                 model=settings.openai_model,
+                max_output_tokens=settings.openai_max_output_tokens,
                 input=[
                     {
                         "role": "system",
@@ -291,10 +294,10 @@ class OpenAIRequirementsGenerator:
                 ],
                 text_format=RequirementsDraft,
             )
-        except Exception:
-            logger.exception(
+        except Exception as exc:
+            logger.warning(
                 "requirements_model_call_failed",
-                extra={"provider": "openai", "model": settings.openai_model},
+                extra={"provider": "openai", "model": settings.openai_model, "failure_type": type(exc).__name__},
             )
             raise
         usage = response.usage

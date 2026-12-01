@@ -50,6 +50,7 @@ class WorkflowState(TypedDict, total=False):
     """Checkpointed graph state. Large payloads live in storage; state holds references."""
 
     run_id: str
+    run_owner: str
     idempotency_key: str
     idea: str
     constraints: list[str]

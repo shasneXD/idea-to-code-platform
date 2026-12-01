@@ -6,6 +6,10 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.types import Command
+from openai import OpenAI
+
 from app.services import coding_workspace
 from app.services.code_retrieval import CodeRetriever, chunk_workspace_files
 from app.services.coding_agent import CodingAgent, CodingOutputError
@@ -23,9 +27,6 @@ from app.workflow.coding import (
 )
 from app.workflow.graph import build_graph
 from app.workflow.jira_plan import EngineeringTask, JiraPlan, UserStory
-from langgraph.checkpoint.memory import MemorySaver
-from langgraph.types import Command
-from openai import OpenAI
 
 
 def test_workspace_inspects_prior_files_and_excludes_secrets(tmp_path: Path) -> None:
@@ -375,18 +376,24 @@ class _CodingAgent:
 
 
 class _RepairingCodingAgent:
-    def __init__(self) -> None:
+    def __init__(self, request_context: bool) -> None:
         self.calls: list[list[dict]] = []
+        self.request_context = request_context
 
     def implement_task(self, *, task, architecture, current_files):
         self.calls.append(current_files)
         if len(self.calls) == 1:
             assert "src/z.ts" in task["existing_workspace_paths"]
             assert all(item["path"] != "src/z.ts" for item in current_files)
+            if not self.request_context:
+                return TaskCodeChange(
+                    summary="Replace the file without its context",
+                    files=[GeneratedFile(path="src/z.ts", content="export const z = 2;", purpose="Update z")],
+                ), {"model": "test-model"}
             return (
                 TaskCodeChange(
-                    summary="Update the existing secondary file",
-                    files=[GeneratedFile(path="src/z.ts", content="export const z = 2;", purpose="Update z")],
+                    summary="Request the existing secondary file",
+                    files=[], request_context=["src/z.ts"],
                 ),
                 {"model": "test-model", "duration_ms": 1, "input_tokens": 2, "output_tokens": 2},
             )
@@ -480,7 +487,9 @@ def test_graph_approves_architecture_then_implements_tasks_sequentially(
     assert waiting.next == ("approve_architecture",)
     assert waiting.values["status"] == "waiting_for_user"
 
-    resume = Command(resume={"decision": "approved", "feedback": "", "actor": "test"})
+    review = waiting.interrupts[0].value
+    resume = Command(resume={"decision": "approved", "feedback": "", "actor": "test",
+                             "approval_id": review["approval_id"], "artifact_hash": review["artifact_hash"]})
     if post_write_interrupt:
         with pytest.raises(OSError, match="task checkpoint"):
             graph.invoke(resume, config=config)
@@ -503,8 +512,9 @@ def test_graph_approves_architecture_then_implements_tasks_sequentially(
     assert workspace_file.read_text(encoding="utf-8") == "// task 2\n"
 
 
-def test_graph_retrieves_existing_file_before_allowing_its_update(tmp_path: Path) -> None:
-    coder = _RepairingCodingAgent()
+@pytest.mark.parametrize("request_context", [True, False])
+def test_graph_retrieves_existing_file_before_allowing_its_update(tmp_path: Path, request_context: bool) -> None:
+    coder = _RepairingCodingAgent(request_context)
     full_plan = _plan()
     task = full_plan.stories[0].tasks[0].model_copy(update={"description": "Start from src/a.ts."})
     one_story = full_plan.stories[0].model_copy(update={"tasks": [task]})
@@ -571,10 +581,19 @@ def test_graph_retrieves_existing_file_before_allowing_its_update(tmp_path: Path
         as_node="approve_jira_plan",
     )
     graph.invoke(None, config=config)
-    graph.invoke(Command(resume={"decision": "approved", "feedback": "", "actor": "test"}), config=config)
-
-    result = graph.get_state(config).values
+    review = graph.get_state(config).interrupts[0].value
+    resume = Command(resume={"decision": "approved", "feedback": "", "actor": "test",
+                             "approval_id": review["approval_id"], "artifact_hash": review["artifact_hash"]})
     updated_file = tmp_path / "workspace" / run_id / "src" / "z.ts"
+    if not request_context:
+        with pytest.raises(ValueError, match="edit files outside its editable context"):
+            graph.invoke(resume, config=config)
+        assert len(coder.calls) == 1
+        assert updated_file.read_text(encoding="utf-8") == "export const z = 1;"
+        return
+
+    graph.invoke(resume, config=config)
+    result = graph.get_state(config).values
     assert result["status"] == "completed"
     assert len(coder.calls) == 2
     assert updated_file.read_text(encoding="utf-8") == "export const z = 2;"

@@ -18,5 +18,6 @@ RUN mkdir -p /opt/wordpress/.wordpress-playground \
     && echo 'cd44160a3fcce179fe170331132fcfc05e84e2f9284e2aad38df2aea6edaeab1  /opt/wordpress/.wordpress-playground/custom-3c939f69.zip' | sha256sum -c -
 
 COPY app/services/verification_worker.py /opt/verification/worker.py
+COPY app/services/wordpress_verification.mjs /opt/wordpress/verify.mjs
 ENTRYPOINT ["python", "/opt/verification/worker.py"]
 CMD ["broker"]

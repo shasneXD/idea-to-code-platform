@@ -20,7 +20,7 @@ async function storefrontPage(url, site) {
 }
 
 async function main() {
-  const [tools, coreZip, themeZip, theme, runId, pluginZip, url] = process.argv.slice(2)
+  const [tools, coreZip, themeZip, theme, runId, pluginZip, url, workspaceDigest] = process.argv.slice(2)
   const site = new URL(url)
   const cli = createRequire(path.join(tools, 'package.json')).resolve('@wp-playground/cli')
   const sdk = createRequire(cli)
@@ -80,7 +80,7 @@ async function main() {
         }
       }
       const page = await handler.request({ method: req.method, url: req.url, headers: { host: site.host } })
-      const headers = { ...page.headers, 'x-i2c-run': runId, 'cache-control': 'no-store' }
+      const headers = { ...page.headers, 'x-i2c-run': runId, 'x-i2c-workspace-digest': workspaceDigest, 'cache-control': 'no-store' }
       res.writeHead(page.httpStatusCode, headers)
       res.end(req.method === 'HEAD' ? undefined : page.bytes)
     } catch (error) {
@@ -92,7 +92,8 @@ async function main() {
   try {
     const response = await fetch(site, { redirect: 'manual' })
     if (response.status !== 200 || response.headers.get('x-i2c-theme') !== theme ||
-        response.headers.get('x-i2c-run') !== runId || !response.headers.get('content-type')?.includes('text/html') ||
+        response.headers.get('x-i2c-run') !== runId || response.headers.get('x-i2c-workspace-digest') !== workspaceDigest ||
+        !response.headers.get('content-type')?.includes('text/html') ||
         !(await response.text()).trim()) throw new Error('The generated theme did not render its home page.')
     if (shop) {
       const shopUrl = new URL(shop)

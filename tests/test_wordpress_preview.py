@@ -1,9 +1,12 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
+from fastapi.testclient import TestClient
+
 from app import main
 from app.services import wordpress, wordpress_preview
-from fastapi.testclient import TestClient
+from app.services.coding_workspace import CodingWorkspace
+from app.services.verification_snapshot import capture_verification_snapshot
 
 
 def test_preview_checks_identity_and_persists_local_evidence(tmp_path, monkeypatch):
@@ -15,6 +18,8 @@ def test_preview_checks_identity_and_persists_local_evidence(tmp_path, monkeypat
     monkeypatch.setattr(main.settings, "checkpoint_backend", "sqlite")
     monkeypatch.setattr(main.settings, "checkpoint_sqlite_path", str(tmp_path / "checkpoints.sqlite"))
     monkeypatch.delenv("IDEA_TO_CODE_COMPOSE", raising=False)
+    with capture_verification_snapshot(CodingWorkspace(run_id, root)) as captured:
+        digest = captured.digest
     identity = {"X-I2C-Run": "another-run", "X-I2C-Theme": slug}
 
     class Preview(BaseHTTPRequestHandler):
@@ -38,8 +43,8 @@ def test_preview_checks_identity_and_persists_local_evidence(tmp_path, monkeypat
             with TestClient(main.app) as client:
                 main.graph.update_state(main._thread_config(run_id), {
                     "run_id": run_id, "status": "completed", "current_stage": "verification",
-                    "verification_results": {"status": "needs_human"}, "acceptance_criteria_results": rows,
-                    "test_results": {"status": "passed", "checks": checks}, "retry_counts": {"verification": 2},
+                    "verification_results": {"status": "needs_human", "workspace_digest": digest}, "acceptance_criteria_results": rows,
+                    "test_results": {"status": "passed", "checks": checks, "workspace_digest": digest}, "retry_counts": {"verification": 2},
                 }, as_node="verify_generated_code")
                 assert client.get(base).json()["wordpress_setup"]["local_preview_available"]
                 route = base + "/verification/local-preview"
@@ -48,10 +53,14 @@ def test_preview_checks_identity_and_persists_local_evidence(tmp_path, monkeypat
                 identity["X-I2C-Theme"] = "inactive-theme"
                 assert client.post(route).status_code == 409
                 identity["X-I2C-Theme"] = slug
+                identity["X-I2C-Workspace-Digest"] = "different-snapshot"
+                assert client.post(route).status_code == 409
+                identity["X-I2C-Workspace-Digest"] = digest
                 response = client.post(route)
                 assert response.status_code == 200, response.text
                 proof = response.json()["verification_results"]["local_preview"]
                 assert proof["theme"] == slug
+                assert proof["workspace_digest"] == digest
                 assert proof["verified_at"] and proof["url"] == wordpress_preview.PREVIEW_URL
         finally:
             server.shutdown()

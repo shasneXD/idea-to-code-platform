@@ -1,9 +1,10 @@
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.types import Command
+
 from app.services.requirements_generator import LocalRequirementsGenerator
 from app.workflow.graph import build_graph
 from app.workflow.jira_plan import JiraPlan
 from app.workflow.state import WorkflowState
-from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.types import Command
 
 
 def _initial_state(run_id: str = "run-test") -> WorkflowState:
@@ -19,6 +20,14 @@ def _initial_state(run_id: str = "run-test") -> WorkflowState:
         "errors": [],
         "retry_counts": {},
     }
+
+
+def _decision(snapshot, decision, **details) -> Command:
+    review = snapshot.interrupts[0].value
+    return Command(resume={
+        "decision": decision, "approval_id": review["approval_id"], "artifact_hash": review["artifact_hash"],
+        **details,
+    })
 
 
 class FakeJiraClient:
@@ -67,23 +76,21 @@ def test_graph_pauses_for_clarification_then_pauses_for_approval() -> None:
     assert "approve_requirements" in approval.next
     assert approval.values["requirements"]["users"] == ["Local shoppers"]
 
-    graph.invoke(Command(resume={"decision": "approved", "actor": "test-user"}), config=config)
+    graph.invoke(_decision(approval, "approved", actor="test-user"), config=config)
     design_review = graph.get_state(config)
     assert design_review.values["requirements_approved"] is True
     assert design_review.values["status"] == "waiting_for_user"
     assert "approve_design" in design_review.next
     assert design_review.values["design_spec"]["pages"]
 
-    graph.invoke(Command(resume={"decision": "approved", "actor": "test-user"}), config=config)
+    graph.invoke(_decision(design_review, "approved", actor="test-user"), config=config)
     jira_review = graph.get_state(config)
     assert jira_review.values["design_approved"] is True
     assert jira_review.values["status"] == "waiting_for_user"
     assert "approve_jira_plan" in jira_review.next
     assert jira_review.values["jira_plan"]["stories"]
 
-    approval = jira_review.interrupts[0].value
-    graph.invoke(Command(resume={"decision": "approved", "actor": "test-user",
-                                 "approval_id": approval["approval_id"], "artifact_hash": approval["artifact_hash"]}), config=config)
+    graph.invoke(_decision(jira_review, "approved", actor="test-user"), config=config)
     architecture_review = graph.get_state(config)
     assert architecture_review.values["status"] == "waiting_for_user"
     assert architecture_review.values["current_stage"] == "architecture"
@@ -124,7 +131,7 @@ def test_human_requested_revisions_stop_after_two_passes() -> None:
 
     for pass_number in range(3):
         graph.invoke(
-            Command(resume={"decision": "changes_requested", "feedback": f"Change {pass_number}"}),
+            _decision(graph.get_state(config), "changes_requested", feedback=f"Change {pass_number}"),
             config=config,
         )
 

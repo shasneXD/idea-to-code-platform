@@ -104,7 +104,7 @@ def bundle_themes(themes: list[Path], scratch: Path) -> list[str]:
     count = 0
     for index, theme in enumerate(themes):
         archive = f"theme-{index}.zip"
-        with zipfile.ZipFile(scratch / archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+        with zipfile.ZipFile(scratch / archive, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as bundle:
             for current, directories, filenames in os.walk(theme, followlinks=False):
                 parent = Path(current)
                 directories[:] = sorted(n for n in directories if n not in (EXCLUDED_DIRS - {"build", "dist"})

@@ -1,9 +1,13 @@
-from pydantic import field_validator
+from typing import Literal
+
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     app_env: str = "development"
+    app_access_mode: Literal["local", "bearer"] = "local"
+    app_access_tokens: SecretStr = SecretStr("")
     checkpoint_backend: str = "sqlite"
     checkpoint_sqlite_path: str = ".idea-to-code/checkpoints.sqlite"
     coding_workspace_root: str = ".idea-to-code/workspaces"
@@ -13,6 +17,8 @@ class Settings(BaseSettings):
     database_url: str = "postgresql://idea:idea@localhost:5432/idea_to_code"
     openai_api_key: str | None = None
     openai_model: str = "gpt-4.1-mini"
+    openai_request_timeout_seconds: int = Field(default=90, ge=5, le=300)
+    openai_max_output_tokens: int = Field(default=16_384, ge=256, le=32_768)
     jira_base_url: str | None = "https://snehaworkmail1998.atlassian.net"
     jira_email: str | None = None
     jira_api_token: str | None = None

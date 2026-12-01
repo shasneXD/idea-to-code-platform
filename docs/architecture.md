@@ -4,8 +4,8 @@
 
 | Layer | Responsibility | Implementation |
 |---|---|---|
-| Frontend | Idea intake, clarification, approvals, progress, artifacts, run history | React + TypeScript + Vite; REST initially, SSE progress later |
-| API | Local run intake, validation, approval and recovery actions | FastAPI + Pydantic, with loopback defaults for the single-operator demo |
+| Frontend | Idea intake, clarification, approvals, progress, artifacts, run history | React + TypeScript + Vite with REST and polling |
+| API | Run intake, validation, attribution, approval and recovery | FastAPI + Pydantic with loopback defaults and an authenticated bearer mode |
 | Orchestration | Stateful transitions, routing, checkpoints, interrupt/resume, bounded retries | LangGraph |
 | Persistence | Workflow checkpoints, audit events, Jira operation claims | SQLite for native runs and PostgreSQL for Compose |
 | Agent nodes | Focused structured reasoning tasks | LLM-backed requirements/design/planning/architecture/review nodes |
@@ -14,7 +14,7 @@
 | Deployment (planned) | Publish and deploy an approved artifact, health check | Provider and GitHub interfaces reserved for future milestones |
 | Observability | Run events, failure codes, model latency and usage | Checkpointed workflow events and backend logs |
 
-The API prepares a bounded snapshot of the selected workspace for verification. A disposable non-root worker runs the checks with an isolated writable directory and networking disabled. The internal Compose broker holds the Docker socket. The API and generated workload receive no socket mount. Jira uses one configured project connection for the local operator. A shared deployment would need authenticated run ownership and attributable approvals.
+The API prepares a bounded snapshot of the selected workspace for verification. A disposable non-root worker runs the checks with an isolated writable directory and networking disabled. The internal Compose broker authenticates API requests and holds the Docker socket, so its process and host belong to the trusted infrastructure. Bearer mode enforces run ownership and attributes decisions. Jira still uses one configured project connection. The Compose stack is designed for a trusted host and operators.
 
 ## 2. End-to-end flow
 
@@ -25,14 +25,14 @@ The API prepares a bounded snapshot of the selected workspace for verification. 
 5. The structured requirements are returned with open questions/assumptions visible. The graph pauses at a requirements approval interrupt; `POST /api/runs/{run_id}/requirements/approval` approves, requests bounded changes, or rejects the draft.
 6. After requirements approval, the design node produces validated pages/sections/components, navigation, user flows, responsive behavior, design tokens, UI states, assumptions, and open questions. A page preview is rendered in the UI.
 7. The graph pauses for a separate design approval. Approval gates Jira planning; change requests allow at most two automated revision passes.
-8. The Jira planning node drafts the hierarchy and assigns stable engineering-criterion IDs, targets, and required evidence. The decision must carry the pending approval ID and artifact digest. The API serializes approval and retry mutations per run and checks the identity against the current checkpoint before resuming. A stale decision returns 409.
+8. The Jira planning node drafts the hierarchy and assigns stable engineering-criterion IDs, targets, and required evidence. Each of the four review stages requires the current approval ID and artifact digest. The API serializes workflow mutations per run and validates the exact pending approval before resuming. A stale decision returns 409. A typed resume action can continue a saved automatic transition after an interruption.
 9. Before each Jira POST, the adapter claims the item in a durable operation table. It stores confirmed issue keys and retains uncertain claims for reconciliation by stable Jira labels and the expected parent. An uncertain claim can be checked again as Jira search catches up. Architecture recovery starts at the architecture node and preserves confirmed Jira issues.
-10. Architecture approval gates the sequential coding queue. The coding node inventories file paths and sizes, ranks candidates before reading within the context budget, and optionally refines the selection with local vectors. Each task stages its complete proposed change set and file hashes in a durable journal. A retry reconciles its staged changes before calling the coding model again. The graph stores the task result and advances the cursor after the changes are applied.
-11. The operator explicitly starts verification. The worker runs configured tests, lint, type checks, builds, or supported WordPress checks in disposable containers. Command results and runtime observations settle typed criteria where possible. Source criteria can go to the model for interpretation, and claims that require human confirmation remain `unclear`.
+10. Architecture approval gates the sequential coding queue. The coding node ranks workspace candidates before reading and can refine the selection with local vectors. A model that needs missing context can request up to three existing files for one bounded follow-up. Existing files are editable only with their full contents in context. Each task stages its complete change set and file hashes in a durable journal. A retry reconciles staged changes before calling the model again.
+11. The operator explicitly starts verification. Command checks and source review use the same captured workspace. Approved runtime criteria match exact check IDs. A source criterion can go to a model for interpretation and requires a quote from a named file. Missing, stale, or unbound evidence stays not verified. The report records the snapshot digest, and an interrupted run can resume the verification action.
 12. **Planned** GitHub repository publication, branch, PR, and checks.
 13. **Planned** Deployment approval, provider execution, health checks, and hosted URL.
 
-The UI subscribes to run events (SSE planned after the first vertical slice) and also supports polling. The browser stores the active run ID and restores the checkpoint through the API on refresh. Local API runs use a permission-restricted SQLite checkpoint; Docker Compose uses Postgres. A one-time `/api/runs/import` endpoint migrates an explicitly approved Milestone 3 response into the new graph and resumes at Jira planning.
+The UI polls for progress. In local mode the browser remembers the active run ID, and a one-time `/api/runs/import` endpoint can migrate an explicitly approved Milestone 3 response. Bearer mode restores runs by URL after authentication and disables this legacy import. Native API runs default to a permission-restricted SQLite checkpoint. Docker Compose uses PostgreSQL.
 
 ## 3. LangGraph state contract
 
@@ -81,7 +81,7 @@ Conditional edges route based on missing answers and approval decisions. Require
 
 ## 5. Integrations and tool policy
 
-- **LLM:** provider interface returning Pydantic-validated structured output; per-node timeouts, token ceilings, redacted prompts/logs, and usage accounting.
+- **LLM.** Provider calls return Pydantic-validated structured output. The OpenAI client has a configurable per-request timeout and output token ceiling, with SDK retries disabled. The benchmark measures coding-call usage where the provider returns it.
 - **Jira:** The REST v3 adapter uses stable item labels, durable claims, and parent checks. An ambiguous create stays in reconciliation until the existing key is confirmed or an operator investigates. Runs approved before the operation ledger also reconcile existing issue labels and pause when the next item is missing. Recovery responses carry typed `available_actions` for the actual pending stage.
 - **GitHub (planned):** Repository, branch, commit, PR, and check operations with human-gated publication.
 - **Coding RAG:** Qdrant embedded persistent storage scoped by run ID; FastEmbed CPU inference using an open model; no embedding API key or remote vector database required. The index stays on the local disk and is mounted on the Docker persistent volume. Indexing skips hidden/secret paths, dependency/build directories, lockfiles, and high-confidence credential-like files. Context is bounded and source metadata is attached to each result.
@@ -93,11 +93,9 @@ Conditional edges route based on missing answers and approval decisions. Require
 
 - SQLite or PostgreSQL stores workflow checkpoints and Jira item operations in separate transactions. The coding workspace journal records file changes independently of either database transaction.
 - Jira stores the operation claim before sending a create and the confirmed key afterward. Workspace recovery resumes the exact staged task after an interrupted batch.
-- Resume uses the same thread ID and public run ID. Jira decisions use an append-only request and decision history.
-- Human approvals are explicit state records with actor, timestamp, scope, and artifact hash; edits invalidate downstream approvals.
-- Credentials use environment or secret manager injection, never prompt/state/repository contents. `.env` is ignored; sample file contains blanks only.
-- Log `run_id`, `node`, `attempt`, `tool`, duration, result, and provider request IDs. Track model usage/cost when returned; redact credentials, user secrets, and sensitive source data.
-- Failures include a stable code, safe user message, diagnostic detail, retryability, and resume stage.
+- Resume uses the same thread ID and public run ID. The four approval gates record requests and decisions in an append-only history with actor, timestamp, scope, and artifact hash.
+- API and provider credentials come from server configuration. Known credential patterns in a captured workspace block verification and transmission to the runner or source reviewer.
+- Coding calls record provider status, latency, and available token usage. Workflow failures surface stage-specific messages and a recovery action when one is available.
 
 ## 7. Milestones
 

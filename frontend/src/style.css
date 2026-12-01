@@ -30,3 +30,12 @@
 .retry-button { margin-top: .8rem; }
 .restore-run { display: flex; align-items: center; gap: 1rem; margin: .8rem 0 1.2rem; color: #6f756b; font-size: .88rem; }
 .restore-run input { max-width: 18rem; font-size: .82rem; }
+.idea-card input[type="password"] {
+  display: block;
+  width: 100%;
+  margin: 12px 0 16px;
+  padding: 10px 12px;
+  border: 1px solid #d9ddd5;
+  border-radius: 3px;
+  font: inherit;
+}

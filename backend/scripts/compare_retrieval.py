@@ -108,6 +108,14 @@ class ScriptedCodingAgent(CodingAgent):
     def implement_task(
         self, *, task: dict[str, Any], architecture: dict[str, Any], current_files: list[dict[str, Any]],
     ) -> tuple[TaskCodeChange, dict[str, Any]]:
+        inventory = set(task["existing_workspace_paths"])
+        editable = {item["path"] for item in current_files if item.get("editable")}
+        missing = sorted(self.fixture.reference_files.keys() & (inventory - editable))
+        if missing:
+            return TaskCodeChange(
+                summary="Request the missing fixture files",
+                files=[], request_context=missing,
+            ), {"model": "scripted-local"}
         return TaskCodeChange(
             summary="Apply the fixture reference changes",
             files=[
@@ -426,7 +434,9 @@ def main() -> None:
     pricing = Pricing(args.input_rate, args.output_rate) if args.input_rate is not None else None
     variants = [variant for variant in VARIANTS if args.mode in {"both", variant.retrieval}]
 
-    client = OpenAI(api_key=settings.openai_api_key, max_retries=0) if execution == "openai" else None
+    client = OpenAI(
+        api_key=settings.openai_api_key, timeout=settings.openai_request_timeout_seconds, max_retries=0,
+    ) if execution == "openai" else None
     try:
         agent = CodingAgent(client=client) if client is not None else None
         with TemporaryDirectory(prefix="i2c-retrieval-") as directory:

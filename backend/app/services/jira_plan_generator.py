@@ -66,7 +66,7 @@ class LocalJiraPlanGenerator:
                             description="Cover primary page behavior, accessibility semantics, and relevant states.",
                             acceptance_criteria=["Automated tests cover the page's primary behavior.", "Tests pass in the project test suite."],
                             acceptance_evidence=[CriterionEvidence(target=f"{page_names[0]} test cases", evidence_type="source"),
-                                                 CriterionEvidence(target="Project test suite", evidence_type="test_suite")],
+                                                 CriterionEvidence(target="Project test suite", evidence_type="test_suite", check_id="project:test-suite")],
                         ),
                     ],
                 )
@@ -91,7 +91,7 @@ class LocalJiraPlanGenerator:
                                 description=f"Add automated coverage for the main {name} page interactions and states.",
                                 acceptance_criteria=["Tests cover the page's primary user flow.", "Tests pass in the project test suite."],
                                 acceptance_evidence=[CriterionEvidence(target=f"{name} test cases", evidence_type="source"),
-                                                     CriterionEvidence(target="Project test suite", evidence_type="test_suite")],
+                                                     CriterionEvidence(target="Project test suite", evidence_type="test_suite", check_id="project:test-suite")],
                             ),
                         ],
                     )
@@ -107,7 +107,7 @@ class LocalJiraPlanGenerator:
                         description="Build the approved pages and interactions from the design specification.",
                         acceptance_criteria=["Approved scope is implemented.", "Relevant automated tests pass."],
                         acceptance_evidence=[CriterionEvidence(target="Approved product behavior", evidence_type="manual"),
-                                             CriterionEvidence(target="Project test suite", evidence_type="test_suite")],
+                                             CriterionEvidence(target="Project test suite", evidence_type="test_suite", check_id="project:test-suite")],
                     )],
                 )
             )
@@ -139,12 +139,15 @@ class LocalJiraPlanGenerator:
 
 class OpenAIJiraPlanGenerator:
     def __init__(self, client: OpenAI | None = None) -> None:
-        self.client = client or OpenAI(api_key=settings.openai_api_key)
+        self.client = client or OpenAI(
+            api_key=settings.openai_api_key, timeout=settings.openai_request_timeout_seconds, max_retries=0,
+        )
 
     def generate(self, *, idea: str, requirements: dict, design: dict, feedback: str = "") -> JiraPlan:
         started = perf_counter()
         response = self.client.responses.parse(
             model=settings.openai_model,
+            max_output_tokens=settings.openai_max_output_tokens,
             input=[
                 {
                     "role": "system",
@@ -157,11 +160,14 @@ class OpenAIJiraPlanGenerator:
                         "Give each task one acceptance_evidence entry per acceptance_criteria item, in the same order. "
                         "Leave criterion_id null. The workflow assigns it when it saves the draft. "
                         "Name the exact page, component, behavior, provider, or check target. Use source only for static claims "
-                        "that code can directly establish, including the existence of test cases. Use test_suite only for "
-                        "the project suite passing, and use the WooCommerce evidence types only for Store API cart totals "
-                        "or order-driven variation stock. Use local_preview only for reachability of the local WordPress "
-                        "homepage. Use manual for browser interaction, third-party results, email receipt, payments, and "
-                        "all runtime claims without a dedicated automated check."
+                        "that code can directly establish, including the existence of test cases. For source, supply one to three "
+                        "exact, safe workspace-relative source_paths that this task will create or update. Use test_suite only "
+                        "for the project suite passing, with check_id project:test-suite or an exact project operation "
+                        "such as npm:test:frontend or pytest:backend (use . for the root). Use woocommerce:cart-totals for "
+                        "WooCommerce Store API cart totals and woocommerce:variation-stock for order-driven variation stock. "
+                        "Use wordpress:local-preview only for reachability of the local WordPress homepage. Set source_paths to [] "
+                        "for runtime or manual criteria, and check_id to null for source and manual. Use manual when the binding "
+                        "is unknown or for browser interaction, third-party results, email receipt or payments."
                     ),
                 },
                 {

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class ArchitectureDecision(BaseModel):
@@ -39,5 +39,16 @@ class GeneratedFile(BaseModel):
 
 class TaskCodeChange(BaseModel):
     summary: str = Field(min_length=5, max_length=500)
-    files: list[GeneratedFile] = Field(min_length=1, max_length=20)
+    files: list[GeneratedFile] = Field(max_length=20)
+    request_context: list[str] = Field(default_factory=list, max_length=3)
     implementation_notes: list[str] = Field(default_factory=list, max_length=12)
+
+    @model_validator(mode="after")
+    def validate_action(self) -> TaskCodeChange:
+        if bool(self.files) == bool(self.request_context):
+            raise ValueError("Return either file changes or a request for additional context.")
+        if any(not path or len(path) > 240 for path in self.request_context):
+            raise ValueError("Context requests must name workspace files.")
+        if len(set(self.request_context)) != len(self.request_context):
+            raise ValueError("Context requests must name distinct files.")
+        return self
