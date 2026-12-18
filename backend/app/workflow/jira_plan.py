@@ -7,6 +7,14 @@ from pydantic import BaseModel, Field, model_validator
 from app.services.acceptance_evidence import safe_source_path, valid_evidence_check_id
 
 EvidenceType = Literal["source", "test_suite", "woocommerce_cart_totals", "woocommerce_variation_stock", "local_preview", "manual"]
+Workstream = Literal["frontend", "backend", "database", "deployment", "testing", "other"]
+
+
+class PlanningRequirement(BaseModel):
+    id: str = Field(min_length=1)
+    text: str = Field(min_length=1)
+    source: str = Field(min_length=1)
+    required_workstream: Workstream | None = None
 
 
 class CriterionEvidence(BaseModel):
@@ -33,6 +41,8 @@ class EngineeringTask(BaseModel):
     description: str = Field(min_length=8, max_length=2000)
     acceptance_criteria: list[str] = Field(min_length=1, max_length=8)
     acceptance_evidence: list[CriterionEvidence] = Field(default_factory=list, max_length=8)
+    workstream: Workstream | None = None
+    requirement_ids: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def evidence_matches_criteria(self) -> EngineeringTask:
@@ -53,3 +63,4 @@ class JiraPlan(BaseModel):
     epic_description: str = Field(min_length=8, max_length=3000)
     stories: list[UserStory] = Field(min_length=1, max_length=12)
     planning_notes: list[str] = Field(default_factory=list, max_length=12)
+    requirement_catalog: list[PlanningRequirement] = Field(default_factory=list)

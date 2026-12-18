@@ -47,6 +47,7 @@ from app.workflow.approval import (
     new_approval,
     pending_approval,
 )
+from app.workflow.jira_coverage import build_requirement_catalog, validate_jira_coverage
 from app.workflow.jira_plan import JiraPlan
 from app.workflow.state import ApprovalRecord, WorkflowState
 
@@ -305,15 +306,21 @@ def build_graph(
 
     def draft_jira_plan(state: WorkflowState) -> dict[str, Any]:
         feedback = state.get("jira_plan_feedback", "")
+        requirements = state.get("requirements", {})
+        design = state.get("design_spec", {})
+        idea = state["idea"]
         if isinstance(jira_planner, LocalJiraPlanGenerator) and feedback and state.get("jira_plan"):
-            plan = revise_local_plan(JiraPlan.model_validate(state["jira_plan"]), feedback)
+            previous = JiraPlan.model_validate(state["jira_plan"])
+            if not previous.requirement_catalog:
+                # An older draft gains the new scope links on revision, while retaining its title and notes.
+                rebuilt = jira_planner.generate(idea=idea, requirements=requirements, design=design)
+                if previous.epic_summary.strip() != rebuilt.epic_summary:
+                    rebuilt = revise_local_plan(rebuilt, f"Epic title: {previous.epic_summary}")
+                previous = rebuilt.model_copy(update={"planning_notes": previous.planning_notes})
+            plan = revise_local_plan(previous, feedback)
         else:
-            plan = jira_planner.generate(
-                idea=state["idea"],
-                requirements=state.get("requirements", {}),
-                design=state.get("design_spec", {}),
-                feedback=feedback,
-            )
+            plan = jira_planner.generate(idea=idea, requirements=requirements, design=design, feedback=feedback)
+        plan = validate_jira_coverage(plan, build_requirement_catalog(requirements, design, idea=idea))
         plan_data = plan.model_dump(mode="json")
         for story_index, story in enumerate(plan_data["stories"], 1):
             for task_index, task in enumerate(story["tasks"], 1):
@@ -448,6 +455,7 @@ def build_graph(
 
     def prepare_coding(state: WorkflowState) -> dict[str, Any]:
         plan = JiraPlan.model_validate(state["jira_plan"])
+        catalog = {reference.id: reference for reference in plan.requirement_catalog}
         issue_stories = state.get("jira_issue_map", {}).get("stories", [])
         tasks: list[dict[str, Any]] = []
         for story_index, story in enumerate(plan.stories):
@@ -462,6 +470,11 @@ def build_graph(
                         "summary": task.summary,
                         "description": task.description,
                         "acceptance_criteria": task.acceptance_criteria,
+                        **({
+                            "workstream": task.workstream,
+                            "linked_requirements": [catalog[reference_id].model_dump(mode="json")
+                                                    for reference_id in task.requirement_ids if reference_id in catalog],
+                        } if task.requirement_ids else {}),
                         "planned_criteria": [
                             {
                                 "criterion": task.acceptance_criteria[criterion_index],

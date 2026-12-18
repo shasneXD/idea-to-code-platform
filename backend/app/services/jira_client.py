@@ -12,11 +12,12 @@ import httpx
 
 from app.config import Settings, settings
 from app.services.jira_operations import JiraOperations, JiraOperationsError, open_jira_operations
-from app.workflow.jira_plan import JiraPlan
+from app.workflow.jira_plan import EngineeringTask, JiraPlan
 
 logger = logging.getLogger(__name__)
 type RunIssues = dict[str, dict[str, str | None]]
 _CREATE_REJECTED_STATUSES = {400, 401, 403, 422}
+_REQUIREMENT_EXCERPT_LENGTH = 160
 
 
 class JiraConfigurationError(RuntimeError):
@@ -58,6 +59,22 @@ def _adf(text: str) -> dict[str, Any]:
 
 def _with_criteria(description: str, criteria: list[str]) -> str:
     return description + "\n\nAcceptance criteria:\n" + "\n".join(f"- {item}" for item in criteria)
+
+
+def _task_description(task: EngineeringTask, requirement_texts: dict[str, str]) -> str:
+    description = _with_criteria(task.description, task.acceptance_criteria)
+    coverage: list[str] = []
+    if task.workstream:
+        coverage.append(f"Workstream: {task.workstream.capitalize()}")
+    if task.requirement_ids:
+        coverage.append("Linked requirements:")
+        for requirement_id in task.requirement_ids:
+            excerpt = " ".join(requirement_texts.get(requirement_id, "").split())
+            if len(excerpt) > _REQUIREMENT_EXCERPT_LENGTH:
+                excerpt = f"{excerpt[:_REQUIREMENT_EXCERPT_LENGTH - 1].rstrip()}…"
+            coverage.append(f"- {requirement_id}: {excerpt}" if excerpt else f"- {requirement_id}")
+    # Legacy task descriptions are part of existing Jira operation digests.
+    return description + "\n\n" + "\n".join(coverage) if coverage else description
 
 
 class JiraRestClient:
@@ -311,6 +328,11 @@ class JiraRestClient:
         project_key = self.config.jira_project_key
         if not project_key:
             raise JiraConfigurationError("JIRA_PROJECT_KEY is not configured.")
+        requirement_texts = {
+            item.id: item.text
+            for item in plan.requirement_catalog
+            if not item.source.startswith("design.") or item.source == "design.summary"
+        }
         run_label = self.run_label(run_id)
         issue_map: dict[str, Any] = {
             "project_key": project_key,
@@ -376,7 +398,7 @@ class JiraRestClient:
                                 f"{story_role}-task-{task_index:02d}",
                                 self.config.jira_issue_type_task,
                                 task.summary,
-                                _with_criteria(task.description, task.acceptance_criteria),
+                                _task_description(task, requirement_texts),
                                 story_issue["key"],
                             )
                         )

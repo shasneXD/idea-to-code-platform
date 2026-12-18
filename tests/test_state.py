@@ -1,8 +1,11 @@
+import pytest
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
 
+from app.services.jira_plan_generator import LocalJiraPlanGenerator
 from app.services.requirements_generator import LocalRequirementsGenerator
 from app.workflow.graph import build_graph
+from app.workflow.jira_coverage import JiraCoverageError
 from app.workflow.jira_plan import JiraPlan
 from app.workflow.state import WorkflowState
 
@@ -101,6 +104,38 @@ def test_graph_pauses_for_clarification_then_pauses_for_approval() -> None:
         if item["approval_type"] == "jira_plan" and item["decision"] == "approved"
     )
     assert jira_approval["actor"] == "test-user"
+
+
+def test_uncovered_jira_draft_never_reaches_the_approval_step() -> None:
+    class IncompletePlanner(LocalJiraPlanGenerator):
+        def generate(self, **kwargs) -> JiraPlan:
+            requirements = dict(kwargs["requirements"])
+            requirements["non_functional_requirements"] = []
+            return super().generate(**{**kwargs, "requirements": requirements})
+
+    def unexpected_jira_client():
+        raise AssertionError("An incomplete draft must never reach Jira.")
+
+    graph = build_graph(jira_plan_generator=IncompletePlanner(), jira_client_factory=unexpected_jira_client)
+    config = {"configurable": {"thread_id": "jira-uncovered"}}
+    graph.update_state(config, {
+        **_initial_state("jira-uncovered"),
+        "requirements": {
+            "functional_requirements": ["[Frontend] Show opening hours on the flower shop homepage."],
+            "non_functional_requirements": ["[Deployment] Deploy the approved site to staging."],
+        },
+        "design_spec": {"pages": [{"title": "Home"}]},
+        "requirements_approved": True,
+        "design_approved": True,
+        "design_approval_decision": "approved",
+    }, as_node="approve_design")
+
+    with pytest.raises(JiraCoverageError, match="Uncovered requirement IDs: NFR-01"):
+        graph.invoke(None, config=config)
+
+    state = graph.get_state(config)
+    assert state.next == ("draft_jira_plan",)
+    assert "jira_plan" not in state.values
 
 
 def test_state_supports_product_and_human_approval_contract() -> None:

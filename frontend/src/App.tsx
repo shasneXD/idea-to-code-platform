@@ -38,9 +38,21 @@ const evidenceLabels = {
   woocommerce_variation_stock: 'WooCommerce variation stock', local_preview: 'Local WordPress preview', manual: 'Human confirmation',
 }
 type CriterionEvidence = { criterion_id: string; target: string; evidence_type: keyof typeof evidenceLabels; source_paths?: string[]; check_id?: string | null }
-type JiraTask = { summary: string; description: string; acceptance_criteria: string[]; acceptance_evidence?: CriterionEvidence[] }
+const jiraWorkstreamLabels = {
+  frontend: 'Frontend', backend: 'Backend', database: 'Database', deployment: 'Deployment', testing: 'Testing', other: 'Other',
+}
+type JiraWorkstream = keyof typeof jiraWorkstreamLabels
+type JiraRequirement = { id: string; text: string; source: string; required_workstream?: JiraWorkstream | null }
+type JiraTask = {
+  summary: string
+  description: string
+  acceptance_criteria: string[]
+  acceptance_evidence?: CriterionEvidence[]
+  workstream?: JiraWorkstream | null
+  requirement_ids?: string[]
+}
 type JiraStory = { summary: string; description: string; acceptance_criteria: string[]; tasks: JiraTask[] }
-type JiraPlan = { epic_summary: string; epic_description: string; stories: JiraStory[]; planning_notes: string[] }
+type JiraPlan = { epic_summary: string; epic_description: string; stories: JiraStory[]; planning_notes: string[]; requirement_catalog?: JiraRequirement[] }
 type JiraIssue = { key: string; summary: string; tasks?: JiraIssue[] }
 type JiraIssueMap = { project_key: string; jira_base_url: string; epic?: JiraIssue; stories: JiraIssue[]; issue_count: number }
 type Architecture = {
@@ -488,6 +500,8 @@ export default function App() {
   const lastError = run?.errors?.[run.errors.length - 1]
   const needsDesignApproval = run?.pending_action?.kind === 'design_approval'
   const jiraApproval = run?.pending_action?.kind === 'jira_plan_approval'
+  const jiraRequirementCatalog = run?.jira_plan?.requirement_catalog ?? []
+  const jiraRequirementIds = new Set(jiraRequirementCatalog.map(requirement => requirement.id))
   const canRequestChanges = run?.pending_action && 'can_request_changes' in run.pending_action && run.pending_action.can_request_changes
   const recovery = run?.available_actions?.find(action => !('approval_id' in action))?.kind
   const confirmedJira = run?.jira_issue_map ?? run?.jira_partial_issue_map
@@ -594,6 +608,11 @@ export default function App() {
             <RequirementList title="Acceptance criteria" values={story.acceptance_criteria} />
             <div className="jira-tasks"><strong>Engineering tasks</strong>{story.tasks.map((task, taskIndex) => <div className="jira-task" key={`${taskIndex}-${task.summary}`}>
               <strong>{task.summary}</strong><p>{task.description}</p>
+              {task.workstream && <p><strong>Workstream</strong> · {jiraWorkstreamLabels[task.workstream]}</p>}
+              {!!task.requirement_ids?.length && <p><strong>Linked requirements</strong> · {task.requirement_ids.map((id, index) => <span key={id}>
+                {index > 0 && ', '}
+                {jiraRequirementIds.has(id) ? <a href={`#jira-requirement-${encodeURIComponent(id)}`}><code>{id}</code></a> : <code>{id}</code>}
+              </span>)}</p>}
               <ul>{task.acceptance_criteria.map((criterion, criterionIndex) => {
                 const evidence = task.acceptance_evidence?.[criterionIndex]
                 return <li key={evidence?.criterion_id ?? `${criterionIndex}-${criterion}`}>{criterion}
@@ -605,6 +624,19 @@ export default function App() {
               })}</ul>
             </div>)}</div>
           </article>)}
+          {jiraRequirementCatalog.length > 0 && <div className="requirement-list">
+            <strong>Requirement catalog</strong>
+            <ul>{jiraRequirementCatalog.map(requirement => {
+              const workstream = requirement.required_workstream && <small> · Required workstream {jiraWorkstreamLabels[requirement.required_workstream]}</small>
+              const designGroup = requirement.source.startsWith('design.') && requirement.source !== 'design.summary'
+              return <li key={requirement.id} id={`jira-requirement-${requirement.id}`}>
+                {designGroup ? <details>
+                  <summary><code>{requirement.id}</code> · Approved design · {requirement.source.slice('design.'.length).replaceAll('_', ' ')}{workstream}</summary>
+                  <p style={{ overflowWrap: 'anywhere' }}>{requirement.text}</p>
+                </details> : <><code>{requirement.id}</code> · {requirement.text}{workstream}</>}
+              </li>
+            })}</ul>
+          </div>}
           <RequirementList title="Planning notes" values={run.jira_plan.planning_notes} />
           {jiraApproval && <section className="review-panel jira-approval">
             <h3>Review before creating Jira issues</h3>
@@ -620,8 +652,8 @@ export default function App() {
           <div className="eyebrow">{run.jira_issue_map ? 'JIRA ISSUES CREATED' : 'CONFIRMED JIRA ISSUES SO FAR'} · {confirmedJira.issue_count} ITEMS</div>
           <h3>Project {confirmedJira.project_key}</h3>
           {confirmedJira.epic && <JiraIssueLink baseUrl={confirmedJira.jira_base_url} issue={confirmedJira.epic} label="EPIC" />}
-          {confirmedJira.stories.map((story, index) => <article className="jira-created-story" key={story.key}>
-            <JiraIssueLink baseUrl={confirmedJira.jira_base_url} issue={story} label={`STORY ${String(index + 1).padStart(2, '0')}`} />
+          {confirmedJira.stories.map(story => <article className="jira-created-story" key={story.key}>
+            <JiraIssueLink baseUrl={confirmedJira.jira_base_url} issue={story} label="STORY" />
             {story.tasks?.map(task => <JiraIssueLink key={task.key} baseUrl={confirmedJira.jira_base_url} issue={task} label="TASK" />)}
           </article>)}
         </section> : null}
@@ -634,7 +666,19 @@ export default function App() {
           <RequirementList title="Testing strategy" values={run.architecture.testing_strategy} />
           <RequirementList title="Repository structure" values={run.architecture.repository_structure.map(item => `${item.path} — ${item.purpose}`)} />
           <RequirementList title="Architecture decisions" values={run.architecture.decisions.map(item => `${item.title}: ${item.rationale}`)} />
-          <div className="requirement-list"><strong>Jira tasks queued for individual implementation</strong><ol>{run.architecture.implementation_plan.map(task => <li key={task.jira_task_key}><code>{task.jira_task_key}</code> {task.summary}</li>)}</ol></div>
+          <div className="requirement-list">
+            <strong>Jira tasks queued for individual implementation</strong>
+            <ol>
+              {run.architecture.implementation_plan.map(task => <li key={task.jira_task_key}>
+                {confirmedJira ? <a
+                  href={jiraIssueUrl(confirmedJira.jira_base_url, task.jira_task_key)}
+                  target="_blank"
+                  rel="noreferrer"
+                  title={`Open ${task.jira_task_key} in Jira`}
+                >{task.summary} <span aria-hidden="true">↗</span></a> : task.summary}
+              </li>)}
+            </ol>
+          </div>
           {needsArchitectureApproval && <>
             <p>Review and approve this architecture before any code-generation API calls. Code generation requires OpenAI API billing and an API key.</p>
             <label className="question"><strong>Request architecture changes</strong><small>Explain the changes before requesting a revision.</small><textarea value={feedback} onChange={event => setFeedback(event.target.value)} placeholder="Optional unless requesting changes" /></label>
@@ -753,6 +797,15 @@ function DesignList({ title, values }: { title: string; values: string[] }) {
   return <div className="requirement-list"><strong>{title}</strong><ul>{values.map((value, index) => <li key={`${title}-${index}`}>{value}</li>)}</ul></div>
 }
 
+function jiraIssueUrl(baseUrl: string, issueKey: string) {
+  return `${baseUrl.replace(/\/$/, '')}/browse/${encodeURIComponent(issueKey)}`
+}
+
 function JiraIssueLink({ baseUrl, issue, label }: { baseUrl: string; issue: JiraIssue; label: string }) {
-  return <div className="jira-issue-link"><span className="jira-index">{label}</span><a href={`${baseUrl.replace(/\/$/, '')}/browse/${encodeURIComponent(issue.key)}`} target="_blank" rel="noreferrer"><code>{issue.key}</code> {issue.summary} ↗</a></div>
+  return <div className="jira-issue-link">
+    <a href={jiraIssueUrl(baseUrl, issue.key)} target="_blank" rel="noreferrer">
+      <strong>{issue.summary}</strong> <span aria-hidden="true">↗</span>{' '}
+      <small className="jira-index">{label} · <code>{issue.key}</code></small>
+    </a>
+  </div>
 }

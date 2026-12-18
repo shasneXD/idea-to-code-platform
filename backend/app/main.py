@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
-from typing import Literal, TypedDict, cast
+from typing import Annotated, Literal, TypedDict, cast
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -17,6 +17,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import Command
+from openai import APIError
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
@@ -41,7 +42,14 @@ from app.services.coding_workspace import CodingWorkspace, WorkspaceError
 from app.services.design_generator import DesignSchemaError
 from app.services.frontend_scaffold import bootstrap_frontend, missing_scaffold_pages
 from app.services.jira_client import JiraAPIError, JiraOutcomeUnknown, JiraReconciliationConflict
-from app.services.jira_plan_generator import LOCAL_REVISION_HELP, revise_local_plan
+from app.services.jira_plan_generator import (
+    LOCAL_REVISION_HELP,
+    JiraDraftConfigurationError,
+    JiraDraftOutputError,
+    JiraDraftPromptError,
+    generate_jira_draft,
+    revise_local_plan,
+)
 from app.services.verification import AcceptanceReviewer
 from app.services.verification_sandbox import INSTALL_COMMAND, runner_available
 from app.services.verification_snapshot import (
@@ -64,6 +72,7 @@ from app.workflow.approval import (
     pending_approval,
 )
 from app.workflow.graph import build_graph
+from app.workflow.jira_coverage import JiraCoverageError
 from app.workflow.jira_plan import JiraPlan
 from app.workflow.state import ApprovalRecord, Stage, WorkflowEvent, WorkflowState
 
@@ -156,6 +165,20 @@ dev_runs: dict[str, WorkflowState] = {}
 class CreateRunRequest(BaseModel):
     idea: str = Field(min_length=8, max_length=4000)
     constraints: list[str] = Field(default_factory=list, max_length=30)
+
+
+class JiraDraftDemoRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    idea: str = Field(min_length=1, max_length=4000)
+    requirements: (
+        Annotated[str, Field(min_length=1, max_length=20_000)]
+        | Annotated[
+            list[Annotated[str, Field(min_length=1, max_length=4000)]],
+            Field(min_length=1, max_length=50),
+        ]
+    )
+    design: dict | None = None
 
 
 class ClarificationAnswersRequest(BaseModel):
@@ -454,6 +477,22 @@ def session_identity() -> dict[str, str]:
     return {"actor": current_actor()}
 
 
+@app.post("/api/intake/jira-draft-demo")
+def jira_draft_demo(request: JiraDraftDemoRequest) -> JiraPlan:
+    """Draft a Jira plan directly from requirements without starting a workflow run."""
+    try:
+        return generate_jira_draft(
+            idea=request.idea, requirements=request.requirements, design=request.design,
+        )
+    except (JiraDraftConfigurationError, JiraDraftPromptError) as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except JiraDraftOutputError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    except APIError as exc:
+        logger.warning("jira_draft_demo_provider_failed", extra={"error_type": type(exc).__name__})
+        raise HTTPException(502, "OpenAI could not complete the Jira draft request.") from exc
+
+
 @app.post("/api/runs", status_code=201)
 def create_run(request: CreateRunRequest) -> dict:
     run_id = str(uuid4())
@@ -629,8 +668,11 @@ def _record_delivery_failure(run_id: str, exc: Exception) -> None:
         _record_workflow_failure(run_id, code, message, stage="planning",
                                  partial_issue_map=exc.issue_map if isinstance(exc, JiraAPIError) else None)
     elif "draft_jira_plan" in next_nodes:
-        _record_workflow_failure(run_id, "JIRA_PLAN_GENERATION_FAILED",
-                                 "The Jira plan could not be drafted. Retry plan generation to continue.", stage="planning")
+        message = (
+            str(exc) if isinstance(exc, JiraCoverageError)
+            else "The Jira plan could not be drafted. Retry plan generation to continue."
+        )
+        _record_workflow_failure(run_id, "JIRA_PLAN_GENERATION_FAILED", message, stage="planning")
     elif "draft_architecture" in next_nodes:
         confirmed = "The Jira hierarchy is saved. " if snapshot.values.get("jira_issue_map") else ""
         _record_workflow_failure(run_id, "ARCHITECTURE_GENERATION_FAILED",

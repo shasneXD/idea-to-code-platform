@@ -26,6 +26,25 @@ Open the [app](http://localhost:5173). The [API health check](http://localhost:8
 
 The credential-free walkthrough ends at Jira plan review. [Live Jira writes and code generation](#live-jira-and-openai) use your own credentials.
 
+The regular OpenAI planner uses the flower-shop brief and backlog as its worked example. It links every engineering task to IDs from the current project's approved requirements and design. The backend checks those links and any explicitly requested workstreams before showing the Jira approval screen. Jira subtasks carry the same references. [Flower-shop project brief and one-shot example](backend/app/services/flower_shop_jira_reference.md)
+
+### Try the draft-only Jira demo
+
+The standalone `POST /api/intake/jira-draft-demo` endpoint accepts an idea, requirements as a text block or list, and an optional `design` object. It loads the worked example for each request and returns the draft Jira plan as JSON. OpenAI is the only provider the endpoint calls. [One-shot prompt](backend/app/services/jira_one_shot_prompt.md)
+
+With the [backend dev dependencies installed](#native-development-and-integrations), run this from the repository root to print a sample draft using a mocked OpenAI response.
+
+```bash
+(cd backend && OPENAI_API_KEY= JIRA_API_TOKEN= ./.venv/bin/python -m pytest -q -s ../tests/test_jira_draft_demo.py::test_jira_draft_demo_returns_draft)
+```
+
+To draft from your own requirements, start the API with `OPENAI_API_KEY` configured and send the request below. This sends the input to OpenAI. If the server uses bearer mode, include your app access token in the `Authorization` header.
+
+```bash
+curl --fail-with-body http://localhost:8000/api/intake/jira-draft-demo \
+  --json '{"idea":"Make the pickup slot form keyboard-accessible","requirements":["Display a visible keyboard focus ring on each existing pickup slot button."]}'
+```
+
 ### Try the Docker verifier
 
 Run this from the repository root while the stack is up. It sends a temporary Python test through the same broker used by the app. Expect `1 passed`.

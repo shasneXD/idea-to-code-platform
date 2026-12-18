@@ -8,6 +8,7 @@ from threading import Barrier, Event, Lock
 
 import httpx
 import pytest
+
 from app.config import Settings
 from app.services.jira_client import (
     JiraAPIError,
@@ -17,6 +18,8 @@ from app.services.jira_client import (
 )
 from app.services.jira_operations import open_jira_operations
 from app.workflow.jira_plan import EngineeringTask, JiraPlan, UserStory
+
+DEFAULT_RUN_ID = "workflow-123"
 
 
 def _plan() -> JiraPlan:
@@ -60,6 +63,7 @@ class FakeJira:
             jira_project_key="FLOWER",
         )
         self.stored: dict[str, dict] = {}
+        self.issues_by_label = {JiraRestClient.run_label(DEFAULT_RUN_ID): self.stored}
         self.posts: Counter[str] = Counter()
         self.hidden: set[str] = set()
         self.drop_response_for: str | None = None
@@ -84,8 +88,8 @@ class FakeJira:
                 search_count = self.search_count
                 issues = [
                     item
-                    for role, item in self.stored.items()
-                    if role not in self.hidden and label in item["fields"]["labels"]
+                    for role, item in self.issues_by_label.get(label, {}).items()
+                    if role not in self.hidden
                 ]
             if self.initial_search_barrier is not None and search_count <= 2:
                 self.initial_search_barrier.wait(5)
@@ -93,7 +97,8 @@ class FakeJira:
         if request.url.path != "/rest/api/3/issue":
             return httpx.Response(404)
         fields = body["fields"]
-        role = fields["labels"][1].removeprefix("i2c-item-")
+        label, item_label = fields["labels"]
+        role = item_label.removeprefix("i2c-item-")
         with self.lock:
             self.posts[role] += 1
             if self.reject_once_for == role:
@@ -103,20 +108,28 @@ class FakeJira:
             self.received_blocked_post.set()
             assert self.resume_blocked_post.wait(5)
         with self.lock:
-            key = f"FLOWER-{len(self.stored) + 1}"
-            assert role not in self.stored, f"duplicate Jira issue for {role}"
-            self.stored[role] = {"key": key, "fields": fields}
+            issues = self.issues_by_label.setdefault(label, {})
+            issue_count = sum(len(run_issues) for run_issues in self.issues_by_label.values())
+            key = f"FLOWER-{issue_count + 1}"
+            assert role not in issues, f"duplicate Jira issue for {role} in {label}"
+            issues[role] = {"key": key, "fields": fields}
         if self.drop_response_for == role:
             if self.unknown_http_status:
                 return httpx.Response(self.unknown_http_status)
             raise httpx.ReadTimeout("fake Jira stored the issue and dropped its response")
         return httpx.Response(201, json={"key": key})
 
-    def create(self, plan: JiraPlan | None = None, *, legacy_reconcile_only: bool = False) -> dict:
+    def create(
+        self,
+        plan: JiraPlan | None = None,
+        *,
+        run_id: str = DEFAULT_RUN_ID,
+        legacy_reconcile_only: bool = False,
+    ) -> dict:
         with httpx.Client(transport=httpx.MockTransport(self)) as http:
             client = JiraRestClient(self.config, http)
             return client.create_plan(
-                run_id="workflow-123",
+                run_id=run_id,
                 plan=plan or _plan(),
                 legacy_reconcile_only=legacy_reconcile_only,
             )
@@ -136,6 +149,28 @@ def test_jira_plan_creation_is_hierarchical_and_idempotent(tmp_path: Path) -> No
     assert jira.posts == {"epic": 1, "story-01": 1, "story-01-task-01": 1}
     assert jira.stored["story-01"]["fields"]["parent"] == {"key": "FLOWER-1"}
     assert jira.stored["story-01-task-01"]["fields"]["parent"] == {"key": "FLOWER-2"}
+
+
+def test_separate_runs_create_distinct_jira_epics_even_with_the_same_title(tmp_path: Path) -> None:
+    jira = FakeJira(tmp_path / "operations.sqlite")
+    same_plan = _plan()
+    similar_plan = same_plan.model_copy(update={"epic_summary": "Build the Bloom Room storefront"})
+    plans = {DEFAULT_RUN_ID: same_plan, "workflow-456": same_plan, "workflow-789": similar_plan}
+
+    created = {run_id: jira.create(plan, run_id=run_id) for run_id, plan in plans.items()}
+
+    assert len({result["epic"]["key"] for result in created.values()}) == 3
+    assert len({result["run_label"] for result in created.values()}) == 3
+    assert jira.search_count == 3
+    jira.fail_search = True
+    with open_jira_operations(jira.config) as operations:
+        for run_id, result in created.items():
+            assert result["epic"]["summary"] == plans[run_id].epic_summary
+            assert operations.get(run_id, "epic").issue_key == result["epic"]["key"]
+            issues = jira.issues_by_label[result["run_label"]]
+            assert issues["story-01"]["fields"]["parent"] == {"key": result["epic"]["key"]}
+            assert jira.create(plans[run_id], run_id=run_id) == result
+    assert jira.posts == {"epic": 3, "story-01": 3, "story-01-task-01": 3}
 
 
 @pytest.mark.parametrize("http_status", [None, 502, 429])
